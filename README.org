@@ -1,0 +1,91 @@
+#+title:   pictl.el — control a Pi terminal from Emacs
+#+options: toc:2 num:t
+
+Emacs client for =pictl=, the control socket of a running Pi coding agent.
+It sets and submits the Pi prompt draft and mirrors and answers the extension dialogs the Pi TUI shows.
+
+* Setup
+
+Start Pi with an abstract socket name in =PICTL_SOCKET=.
+The name is up to you; =pictl= is a good default.
+
+#+begin_src shell
+PICTL_SOCKET=pictl pi
+#+end_src
+
+Emacs cannot address an abstract Unix socket directly: its =make-network-process= copies the service string up to the first NUL.
+The [[https://lists.gnu.org/archive/html/bug-gnu-emacs/2016-03/msg00898.html][Emacs bug #23068]] asks for abstract socket support.
+Until it lands, the package runs =socat - ABSTRACT-CONNECT:<name>= and speaks the line protocol over socat's standard input and output.
+Install [[https://www.dest-unreach.org/socat/][socat]], or use the Nix package, which pins it to the store path.
+A socket value that starts with =/= is a filesystem path and connects without socat.
+The Pi extension binds the abstract namespace, so a path needs a server that binds one.
+
+The package reads =PICTL_SOCKET= by default.
+Set =pictl-socket= to override it, or to use a filesystem path:
+
+#+begin_src emacs-lisp
+(setopt pictl-socket "pictl")
+#+end_src
+
+* Commands
+
+#+begin_src emacs-lisp
+(keymap-set global-map "C-c p s" #'pictl-set-region)
+(keymap-set global-map "C-c p i" #'pictl-insert-region)
+(keymap-set global-map "C-c p RET" #'pictl-submit)
+#+end_src
+
+- =pictl-set-region= replaces the Pi prompt draft with the region.
+- =pictl-set-text= prompts for a draft.
+- =pictl-insert-region= inserts the region at the Pi prompt cursor.
+- =pictl-insert-text= prompts for text to insert.
+- =pictl-submit= presses Enter in the Pi prompt.
+- =pictl-clear= clears the draft.
+- =pictl-state= prints a one-line summary.
+- =pictl-list-dialogs= returns the open dialogs and shows their ids and kinds.
+- =pictl-answer-dialog= answers a dialog.
+  A select completes over its options, a confirm asks yes or no, input and editor read a string, and a custom or rpiv dialog reads a JSON value.
+- =pictl-cancel-dialog= cancels a dialog.
+- =pictl-keys= sends key names such as =down= or =enter= to a custom dialog.
+- =pictl-screen-dialog= shows the rendered dialog screen in =*pictl-dialog*=.
+
+A dialog can also be answered from the terminal while it is open.
+The first answer, local or remote, wins; the other side receives =already_answered=.
+
+* Events
+
+=pictl-event-functions= receives every event as a parsed alist.
+The important events are =dialog.open= and =dialog.close=.
+A future UI can build on the hook; =pictl-event-log= is a minimal example:
+
+#+begin_src emacs-lisp
+(add-hook 'pictl-event-functions #'pictl-event-log)
+#+end_src
+
+The hook runs inside the process filter, so keep it quick.
+Use =run-at-time= for work that can block.
+
+* Library
+
+=pictl-request= is the generic transport.
+It sends an operation and optional fields, and returns the response alist.
+It signals =pictl-error= on an error response, a closed connection or a timeout.
+
+#+begin_src emacs-lisp
+(pictl-request "dialog.answer"
+               '((dialogId . 3) (value . "B")))
+#+end_src
+
+The protocol is newline-delimited JSON.
+See the =pictl= Pi extension for the operation list and the event shapes.
+
+* Security
+
+The socket lets a local process edit, submit, and answer tool-approval dialogs in the Pi session.
+Anyone who can connect has that power.
+Pi's abstract socket has no filesystem permission bit, so use it on a single-user host or isolate it in a network namespace.
+A filesystem path gets ordinary file permissions; keep it in a private directory.
+
+* License
+
+AGPL-3.0-or-later.
