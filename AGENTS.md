@@ -13,10 +13,14 @@ License: AGPL-3.0-or-later.
 - `pictl.el` — transport, JSON protocol, commands, and the event hook.
 - `test/pictl-test.el` — ERT suite for socket resolution, request encoding, response dispatch, and
   event hooks.
-- `flake.nix` — `melpaBuild`, ERT and lint checks, devShell, treefmt, and the pinned socat path.
+- `flake.nix` — `nagy.emacs` config of `github:nagy/common`, which supplies `melpaBuild`, the ERT
+  run, and the lint gate; plus the pinned socat path and `checks.default`.
 - `README.org` — user documentation.
 
 ## Build and test
+
+`nix flake check` builds `checks.default` (the package, whose `doCheck` runs `test/*-test.el`),
+`checks.lint` (package-lint and checkdoc), and `checks.treefmt`.
 
 - `nix flake check` — the gate. Run it before you finish.
 - `nix build` — the package only; `melpaBuild` runs the ERT suite.
