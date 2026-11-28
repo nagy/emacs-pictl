@@ -69,6 +69,7 @@ variable."
   :type '(choice (const :tag "From PICTL_SOCKET" nil)
                  (string :tag "Socket name or path")))
 
+;; NIX-EMACS-PROGRAM: pictl-socat-program socat
 (defcustom pictl-socat-program "socat"
   "Socat executable used to reach an abstract socket.
 The Nix build pins this to the store path of `pkgs.socat'; elsewhere,

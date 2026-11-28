@@ -14,7 +14,8 @@ License: AGPL-3.0-or-later.
 - `test/pictl-test.el` — ERT suite for socket resolution, request encoding, response dispatch, and
   event hooks.
 - `flake.nix` — `nagy.emacs` config of `github:nagy/common`, which supplies `melpaBuild`, the ERT
-  run, and the lint gate; plus the pinned socat path and `checks.default`.
+  run, and the lint gate; plus `checks.default`. The socat pin lives in `pictl.el` as a
+  `;; NIX-EMACS-PROGRAM:` annotation, not in the flake.
 - `README.org` — user documentation.
 
 ## Build and test
@@ -45,7 +46,8 @@ https://lists.gnu.org/archive/html/bug-gnu-emacs/2016-03/msg00898.html.
 For an abstract name the package starts `socat - ABSTRACT-CONNECT:<name>` and uses its stdio as the
 socket.
 A value that starts with `/` is a filesystem path and uses `make-network-process :family 'local`.
-The Nix build substitutes `pictl-socat-program` with the `pkgs.socat` store path.
+The Nix build substitutes `pictl-socat-program` with the `pkgs.socat` store path; the
+`;; NIX-EMACS-PROGRAM: pictl-socat-program socat` line above the defcustom is what asks for it.
 
 ### Protocol
 
@@ -73,8 +75,9 @@ A socket change disconnects and reconnects on the next request.
   partial response alist.
 - JSON false is `:json-false`; nil encodes as null. Confirm answers and parsed false values use
   `:json-false`.
-- Keep the `postPatch` replacement of `pictl-socat-program` and the defcustom's first line in
-  step; a changed first line silently leaves the packaged command on `$PATH`.
+- Keep the `;; NIX-EMACS-PROGRAM: pictl-socat-program socat` line directly above that defcustom, and
+  keep its default a literal string. Without the line the packaged command is whatever `$PATH`
+  finds at runtime; with a default the build cannot read, evaluation fails.
 - Tests stay transport-independent: no Pi process, no socat, no network.
 - Do not require Magit, Projectile, or any third-party Elisp. The package uses Emacs built-ins and
   socat only.

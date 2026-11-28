@@ -45,16 +45,6 @@
             src = ./.;
             name = "pictl";
 
-            # Emacs cannot address an abstract Unix socket: its
-            # `make-network-process' copies the service string up to the first
-            # NUL.  The package therefore runs socat.  Pin the executable to its
-            # store path so the installed package works without anything on
-            # $PATH.
-            postPatch = ''
-              substituteInPlace pictl.el \
-                --replace-fail '(defcustom pictl-socat-program "socat"' '(defcustom pictl-socat-program "${lib.getExe' pkgs.socat "socat"}"'
-            '';
-
             meta = {
               description = "Control a running Pi TUI from Emacs";
               longDescription = ''
