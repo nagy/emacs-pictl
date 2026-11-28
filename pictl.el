@@ -22,6 +22,7 @@
 ;; Keywords: tools, processes
 ;; Package-Requires: ((emacs "30.1"))
 ;; URL: https://github.com/nagy/emacs-pictl
+;; SPDX-License-Identifier: AGPL-3.0-or-later
 
 ;;; Commentary:
 

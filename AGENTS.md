@@ -14,8 +14,10 @@ License: AGPL-3.0-or-later.
 - `test/pictl-test.el` — ERT suite for socket resolution, request encoding, response dispatch, and
   event hooks.
 - `flake.nix` — `nagy.emacs` config of `github:nagy/common`, which supplies `melpaBuild`, the ERT
-  run, and the lint gate; plus `checks.default`. The socat pin lives in `pictl.el` as a
-  `;; NIX-EMACS-PROGRAM:` annotation, not in the flake.
+  run, the lint gate and the dev shell; plus `checks.default`. It states nothing about the package itself: version, description,
+  licence, homepage and maintainers come from the header of `pictl.el`, the socat pin is the
+  `;; NIX-EMACS-PROGRAM:` annotation next to its defcustom, and the long prose is the file's
+  Commentary.
 - `README.org` — user documentation.
 
 ## Build and test
@@ -26,7 +28,8 @@ License: AGPL-3.0-or-later.
 - `nix flake check` — the gate. Run it before you finish.
 - `nix build` — the package only; `melpaBuild` runs the ERT suite.
 - `nix fmt` — treefmt and nixfmt. Never run the formatters standalone.
-- `nix develop` — Emacs, socat, and treefmt for interactive testing.
+- `nix develop` — Emacs, socat, and treefmt for interactive testing. socat is on `PATH` because of
+  the annotation, not because of an `extraPackages` entry.
 - Ad-hoc suite: `emacs --batch -L . -L test -l test/pictl-test.el -f ert-run-tests-batch-and-exit`.
 
 ## Architecture
@@ -78,6 +81,9 @@ A socket change disconnects and reconnects on the next request.
 - Keep the `;; NIX-EMACS-PROGRAM: pictl-socat-program socat` line directly above that defcustom, and
   keep its default a literal string. Without the line the packaged command is whatever `$PATH`
   finds at runtime; with a default the build cannot read, evaluation fails.
+- Keep the `;; SPDX-License-Identifier: AGPL-3.0-or-later` header: `meta.license` is read from it.
+  `URL:`, `Version:` and `Maintainer:` are where `meta` comes from, and a missing `Version:` or an
+  address that nixpkgs does not know stops the build.
 - Tests stay transport-independent: no Pi process, no socat, no network.
 - Do not require Magit, Projectile, or any third-party Elisp. The package uses Emacs built-ins and
   socat only.
