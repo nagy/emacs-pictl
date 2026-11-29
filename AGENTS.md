@@ -5,14 +5,16 @@
 `pictl.el`: Emacs Lisp client for the `pictl` control socket of a running Pi TUI.
 It edits and submits the Pi prompt draft, lists and answers extension dialogs, and exposes
 dialog events through a hook.
+One Emacs can drive several Pi sessions: a connection is an ordinary Emacs process, and the
+commands take it as their first argument.
 Emacs 30.1 or newer.
 License: AGPL-3.0-or-later.
 
 ## Layout
 
 - `pictl.el` — transport, JSON protocol, commands, and the event hook.
-- `test/pictl-test.el` — ERT suite for socket resolution, request encoding, response dispatch, and
-  event hooks.
+- `test/pictl-test.el` — ERT suite for socket resolution, request encoding, response dispatch,
+  event hooks, and connection state. A pipe process stands in for a connection.
 - `flake.nix` — `nagy.emacs` config of `github:nagy/common`, which supplies `melpaBuild`, the ERT
   run, the lint gate and the dev shell; plus `checks.default`. It states nothing about the package itself: version, description,
   licence, homepage and maintainers come from the header of `pictl.el`, the socat pin is the
@@ -34,8 +36,8 @@ License: AGPL-3.0-or-later.
 
 ## Architecture
 
-A command calls `pictl--request`, which writes one JSON line and waits for the response with a
-matching `id`.
+A command calls `pictl--request` with a connection, which writes one JSON line and waits for the
+response with a matching `id`.
 The process filter splits lines; responses fill a pending cell, and events go to
 `pictl-event-functions`.
 
@@ -61,9 +63,27 @@ Events carry `event`: `snapshot`, `dialog.open`, or `dialog.close`.
 
 ### State
 
-`pictl--process` is the live process, `pictl--socket` the value it was started for,
-`pictl--pending` an alist of request cells, and `pictl--buffer` the unparsed tail.
-A socket change disconnects and reconnects on the next request.
+A connection is an Emacs process; the socket is only the default instance, and the rest are named
+when the caller asks for them.
+Per-connection state lives in process properties: `pictl--socket` marks the process as ours and
+names the socket, `pictl--buffer` holds the unparsed tail, `pictl--pending` an alist of request
+cells, `pictl--last-error` the last response that carried no request id, and
+`pictl--stderr-buffer` the socat diagnostics.
+`pictl-connection-socket` is the public reader, and `pictl-instances` enumerates `(process-list)`
+with it, so foreign processes never appear.
+`pictl--next-id` is the only global, and request ids are per connection in practice.
+
+`pictl--connect` normalizes the socket, reuses a live connection for the same socket, and opens
+one otherwise.
+`pictl--ensure-process` reopens a dead handle on its recorded socket, so a stored connection
+survives a Pi restart; only death mid-request is reported as a closed connection.
+The sentinel releases what a dead process owns: it reads the socat diagnostics into
+`pictl--stderr-text` and kills the buffer, which no garbage collector would collect.
+`delete-process` closes a connection and runs that sentinel; there is no disconnect command.
+
+`pictl--read-process` picks the target of an interactive command: the only live connection when it
+is the configured socket, and otherwise a prompt over the live socket names with `pictl-socket`
+preselected, so a configured socket is never silently bypassed.
 
 ## Rules
 
@@ -71,7 +91,13 @@ A socket change disconnects and reconnects on the next request.
 - Keep the full AGPL-3.0-or-later header in every `.el` file.
 - The process filter must never signal: catch parse and hook errors, or one bad line stops the
   connection.
-- Keep one connection per socket value. Compare `pictl--socket` before reusing `pictl--process`.
+- Keep one connection per socket value: `pictl--connect` searches `pictl-instances` before it
+  opens a new one.
+- Keep per-connection state in process properties named with a `pictl--` prefix, and release
+  buffers and other non-collectable resources in `pictl--sentinel`, which also runs on
+  `delete-process`. Do not add a global for what belongs to one connection.
+- Reject a process that is not a pictl connection instead of writing to it: `pictl-connection-socket`
+  is the marker test.
 - Strip one leading `@` from an abstract name and accept only `[A-Za-z0-9_.-]+`; a value starting
   with `/` is a path. Reject anything else with `user-error`.
 - Signal `pictl-error` for an error response, a closed connection, or a timeout. Never return a
@@ -84,7 +110,8 @@ A socket change disconnects and reconnects on the next request.
 - Keep the `;; SPDX-License-Identifier: AGPL-3.0-or-later` header: `meta.license` is read from it.
   `URL:`, `Version:` and `Maintainer:` are where `meta` comes from, and a missing `Version:` or an
   address that nixpkgs does not know stops the build.
-- Tests stay transport-independent: no Pi process, no socat, no network.
+- Tests stay transport-independent: no Pi process, no socat, no network. A pipe process stands in
+  for a connection.
 - Do not require Magit, Projectile, or any third-party Elisp. The package uses Emacs built-ins and
   socat only.
 
@@ -95,7 +122,10 @@ A socket change disconnects and reconnects on the next request.
   for flags. Keep the first line under 80 columns.
 - A command that changes the draft prints one short `message`; a library function returns the
   response alist.
-- Event hooks receive the parsed alist. Do not assume more than `event`; inspect the payload.
+- Every public function that talks to Pi takes the connection from `pictl-connect` as its first
+  argument; an interactive form reads it with `pictl--read-process`.
+- Event hooks receive the parsed alist. Do not assume more than `event` and `pictl-process`;
+  inspect the payload.
 - Keep event hooks fast. They run inside the process filter; defer blocking work with
   `run-at-time`.
 - Use `json-encode` and `json-parse-string`; no third-party JSON library.
@@ -105,7 +135,6 @@ A socket change disconnects and reconnects on the next request.
 - Add a dialog UI on `dialog.open` (minibuffer or `tabulated-list`).
 - Add a friendly rpiv `answers` command; `pictl-answer-dialog` currently takes a raw JSON value for
   custom dialogs.
-- Add instance discovery for several Pi sessions.
 - Add a transient or minor-mode keymap for the commands.
 - Add direct filesystem-socket support to the Pi extension only if Emacs needs it; today socat is
   the bridge.

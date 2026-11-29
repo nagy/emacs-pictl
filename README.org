@@ -20,12 +20,41 @@ Install [[https://www.dest-unreach.org/socat/][socat]], or use the Nix package, 
 A socket value that starts with =/= is a filesystem path and connects without socat.
 The Pi extension binds the abstract namespace, so a path needs a server that binds one.
 
-The package reads =PICTL_SOCKET= by default.
-Set =pictl-socket= to override it, or to use a filesystem path:
+The package reads =PICTL_SOCKET= by default, and =pictl-socket= overrides it or names a filesystem path.
+Both only name the default instance; see [[*Several instances]] for more.
 
 #+begin_src emacs-lisp
 (setopt pictl-socket "pictl")
 #+end_src
+
+* Several instances
+
+Each Pi gets its own socket name:
+
+#+begin_src shell
+PICTL_SOCKET=pictl-a pi
+PICTL_SOCKET=pictl-b pi
+#+end_src
+
+=pictl-connect= returns a connection, and connects on demand when none is live yet:
+
+#+begin_src emacs-lisp
+(let ((second (pictl-connect "pictl-b")))
+  (pictl-set-text second "work on the second session"))
+#+end_src
+
+=pictl-instances= lists the live connections.
+They are ordinary Emacs processes: =delete-process= closes one, and =pictl-connection-socket= names it.
+Every command takes a connection as its first argument, so a loop over the instances reaches all of them:
+
+#+begin_src emacs-lisp
+(mapc #'pictl-state (pictl-instances))
+#+end_src
+
+A connection object that died is reopened on its socket by the next request, so a handle survives a Pi restart.
+
+Interactively the commands use the only live connection, and otherwise complete over the live socket names with =pictl-socket= preselected.
+A name that is not connected yet is connected on demand, and a configured =pictl-socket= is never silently bypassed.
 
 * Commands
 
@@ -47,7 +76,7 @@ Set =pictl-socket= to override it, or to use a filesystem path:
   A select completes over its options, a confirm asks yes or no, input and editor read a string, and a custom or rpiv dialog reads a JSON value.
 - =pictl-cancel-dialog= cancels a dialog.
 - =pictl-keys= sends key names such as =down= or =enter= to a custom dialog.
-- =pictl-screen-dialog= shows the rendered dialog screen in =*pictl-dialog*=.
+- =pictl-screen-dialog= shows the rendered dialog screen in =*pictl-dialog <socket>*=.
 
 A dialog can also be answered from the terminal while it is open.
 The first answer, local or remote, wins; the other side receives =already_answered=.
@@ -56,10 +85,20 @@ The first answer, local or remote, wins; the other side receives =already_answer
 
 =pictl-event-functions= receives every event as a parsed alist.
 The important events are =dialog.open= and =dialog.close=.
+Each alist also carries =pictl-process=, the connection that sent it.
 A future UI can build on the hook; =pictl-event-log= is a minimal example:
 
 #+begin_src emacs-lisp
 (add-hook 'pictl-event-functions #'pictl-event-log)
+#+end_src
+
+An event from one of several instances names its sender:
+
+#+begin_src emacs-lisp
+(defun my-pictl-event (event)
+  (message "%s: %s"
+           (pictl-connection-socket (alist-get 'pictl-process event))
+           (alist-get 'event event)))
 #+end_src
 
 The hook runs inside the process filter, so keep it quick.
@@ -68,11 +107,13 @@ Use =run-at-time= for work that can block.
 * Library
 
 =pictl-request= is the generic transport.
-It sends an operation and optional fields, and returns the response alist.
+It sends an operation on a connection, with optional fields, and returns the response alist.
+A connection of nil means the default socket.
 It signals =pictl-error= on an error response, a closed connection or a timeout.
 
 #+begin_src emacs-lisp
-(pictl-request "dialog.answer"
+(pictl-request (pictl-connect)
+               "dialog.answer"
                '((dialogId . 3) (value . "B")))
 #+end_src
 
