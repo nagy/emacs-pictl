@@ -63,8 +63,8 @@ Events carry `event`: `snapshot`, `dialog.open`, or `dialog.close`.
 
 ### State
 
-A connection is an Emacs process; the socket is only the default instance, and the rest are named
-when the caller asks for them.
+A connection is an Emacs process, and its socket is named by whoever asks for it: the package has
+no default socket and reads no environment variable.
 Per-connection state lives in process properties: `pictl--socket` marks the process as ours and
 names the socket, `pictl--buffer` holds the unparsed tail, `pictl--pending` an alist of request
 cells, `pictl--last-error` the last response that carried no request id, and
@@ -81,9 +81,9 @@ The sentinel releases what a dead process owns: it reads the socat diagnostics i
 `pictl--stderr-text` and kills the buffer, which no garbage collector would collect.
 `delete-process` closes a connection and runs that sentinel; there is no disconnect command.
 
-`pictl--read-process` picks the target of an interactive command: the only live connection when it
-is the configured socket, and otherwise a prompt over the live socket names with `pictl-socket`
-preselected, so a configured socket is never silently bypassed.
+`pictl--read-process` picks the target of an interactive command: the only live connection without
+prompting, otherwise a prompt over the live socket names, which takes a free-form name when none
+is live.
 
 ## Rules
 
@@ -100,6 +100,9 @@ preselected, so a configured socket is never silently bypassed.
   is the marker test.
 - Strip one leading `@` from an abstract name and accept only `[A-Za-z0-9_.-]+`; a value starting
   with `/` is a path. Reject anything else with `user-error`.
+- Name the socket explicitly. Never read `PICTL_SOCKET` or any other environment variable, never
+  pick a default socket, and never scan for listeners: that variable configures the Pi side, and
+  the caller that started Pi knows the name it gave it. A nil socket is a `user-error`.
 - Signal `pictl-error` for an error response, a closed connection, or a timeout. Never return a
   partial response alist.
 - JSON false is `:json-false`; nil encodes as null. Confirm answers and parsed false values use
@@ -136,6 +139,8 @@ preselected, so a configured socket is never silently bypassed.
 - Add a friendly rpiv `answers` command; `pictl-answer-dialog` currently takes a raw JSON value for
   custom dialogs.
 - Add a transient or minor-mode keymap for the commands.
+- Start Pi from Emacs, so the name reaches `pictl-connect` from the process it launched rather than
+  from typing.
 - Add direct filesystem-socket support to the Pi extension only if Emacs needs it; today socat is
   the bridge.
 

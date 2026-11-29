@@ -27,12 +27,15 @@
 ;;; Commentary:
 
 ;; Emacs client for pictl, the control socket of the Pi coding agent.
-;; Start Pi with PICTL_SOCKET set to an abstract socket name:
+;; The Pi extension listens when PICTL_SOCKET names a socket:
 ;;
-;;   PICTL_SOCKET=pictl pi
+;;   PICTL_SOCKET=main pi
 ;;
-;; Then use the commands below to set or submit the Pi prompt draft, and
-;; to list, inspect and answer extension dialogs.
+;; Emacs never reads that variable: it names the same socket itself, with
+;; `(pictl-connect "main")' or the commands below, which set and submit
+;; the Pi prompt draft and list, inspect and answer extension dialogs.
+;; Nothing is discovered, because the client that starts Pi knows the
+;; name it gave it.
 ;;
 ;; Emacs cannot address an abstract Unix socket directly: its
 ;; `make-network-process' copies the service string up to the first NUL.
@@ -68,15 +71,6 @@
   :group 'tools
   :prefix "pictl-")
 
-(defcustom pictl-socket nil
-  "Default pictl socket.
-A string is either an abstract socket name, with an optional leading
-`@', or a filesystem path.  `pictl-connect' falls back to this socket
-when it is given none; nil means use the PICTL_SOCKET environment
-variable."
-  :type '(choice (const :tag "From PICTL_SOCKET" nil)
-                 (string :tag "Socket name or path")))
-
 ;; NIX-EMACS-PROGRAM: pictl-socat-program socat
 (defcustom pictl-socat-program "socat"
   "Socat executable used to reach an abstract socket.
@@ -108,13 +102,13 @@ inside the process filter."
 
 (define-error 'pictl-error "Pictl error")
 
-(defun pictl-connect (&optional socket)
+(defun pictl-connect (socket)
   "Return a live connection to SOCKET, connecting when needed.
 SOCKET is an abstract socket name, with an optional leading `@', or a
-filesystem path when it starts with `/'.  Nil means the value of
-`pictl-socket', or the PICTL_SOCKET environment variable when that is
-nil too.  The result is an Emacs process: it is the first argument of
-every command here, and `delete-process' closes it."
+filesystem path when it starts with `/'.  Name it here rather than
+importing it: the package has no default socket and reads no
+environment variable.  The result is an Emacs process: it is the first
+argument of every command here, and `delete-process' closes it."
   (pictl--connect socket))
 
 (defun pictl-connection-socket (process)
@@ -134,10 +128,9 @@ processes belonging to other packages never appear in the list."
 
 (defun pictl-request (process op &optional fields)
   "Send PROCESS the request OP with FIELDS and return the response alist.
-PROCESS is a connection from `pictl-connect', or nil for the default
-socket.  FIELDS is an alist appended to the request object.  Signal
-`pictl-error' when the server answers with an error, or when the
-connection fails or times out."
+PROCESS is a connection from `pictl-connect'.  FIELDS is an alist
+appended to the request object.  Signal `pictl-error' when the server
+answers with an error, or when the connection fails or times out."
   (pictl--request process op fields))
 
 (defun pictl--request (process op &optional fields)
@@ -183,10 +176,10 @@ Signal `pictl-error' on a server error, a closed connection or a timeout."
 (defun pictl--ensure-process (&optional process)
   "Return the live process for PROCESS.
 PROCESS is a connection from `pictl-connect'; a dead one is reopened on
-the socket it was made for.  Nil or a socket name connects the default
-socket or that socket instead."
+the socket it was made for.  A socket name as a string connects that
+socket instead.  Nil signals `user-error'."
   (cond
-   ((null process) (pictl--connect nil))
+   ((null process) (user-error "Pictl: no connection given"))
    ((not (processp process)) (pictl--connect process))
    ((null (pictl-connection-socket process))
     (signal 'pictl-error (list "Pictl: not a pictl connection")))
@@ -195,11 +188,8 @@ socket or that socket instead."
 
 (defun pictl--connect (socket)
   "Return a live connection to SOCKET, opening one when needed.
-SOCKET is normalized first, so a leading `@' is stripped.  Nil means
-`pictl-socket', or the PICTL_SOCKET environment variable."
-  (let ((socket (if socket
-                    (pictl--normalize-socket socket)
-                  (pictl--socket-value))))
+SOCKET is normalized first, so a leading `@' is stripped."
+  (let ((socket (pictl--normalize-socket socket)))
     (or (seq-find (lambda (process)
                     (equal (pictl-connection-socket process) socket))
                   (pictl-instances))
@@ -226,27 +216,11 @@ SOCKET is normalized first, so a leading `@' is stripped.  Nil means
     (signal 'pictl-error (list (format "Pictl: %s"
                                        (pictl--error-text response))))))
 
-(defun pictl--socket-value ()
-  "Return the configured socket name or path.
-A leading `@' is stripped from an abstract name, and a value starting
-with `/` is a filesystem path; anything else must match a conservative
-abstract name charset so socat parses it as one address.  Signal
-`user-error' when nothing is configured."
-  (or (pictl--configured-socket)
-      (user-error "Pictl: set PICTL_SOCKET or customize `pictl-socket'")))
-
-(defun pictl--configured-socket ()
-  "Return the normalized `pictl-socket' or PICTL_SOCKET value, or nil."
-  (let ((value (or pictl-socket (getenv "PICTL_SOCKET"))))
-    (and value
-         (not (string-empty-p value))
-         (pictl--normalize-socket value))))
-
 (defun pictl--normalize-socket (value)
   "Return VALUE as an abstract socket name or a filesystem path.
 Signal `user-error' when VALUE is empty or not a plausible socket."
   (when (or (null value) (string-empty-p value))
-    (user-error "Pictl: set PICTL_SOCKET or customize `pictl-socket'"))
+    (user-error "Pictl: no socket given"))
   (let ((value (if (string-prefix-p "@" value) (substring value 1) value)))
     (cond
      ((string-prefix-p "/" value) value)
@@ -407,18 +381,17 @@ once the connection has died as well."
 
 (defun pictl--read-process ()
   "Return a connection to run a command against.
-Return the only live connection without prompting when it is the default
-socket, or when no socket is configured.  Otherwise complete over the
-live socket names with `pictl-socket' preselected, so a configured socket
-is never bypassed; a typed name is connected on demand."
-  (let* ((sockets (mapcar #'pictl-connection-socket (pictl-instances)))
-         (default (or (pictl--configured-socket) (car sockets))))
+Return the only live connection without prompting.  Otherwise complete
+over the live socket names.  With none live the prompt takes a free-form
+name, since nothing is discovered and the caller started Pi itself; a
+socket that is not connected yet is connected on demand."
+  (let ((sockets (mapcar #'pictl-connection-socket (pictl-instances))))
     (pictl-connect
      (cond
-      ((null sockets) default)
-      ((equal sockets (list default)) default)
-      (t (completing-read "Pi instance: " sockets
-                          nil nil nil nil default))))))
+      ((cdr sockets) (completing-read "Pi socket: " sockets
+                                      nil nil nil (car sockets)))
+      ((car sockets))
+      (t (completing-read "Pi socket: " nil))))))
 
 ;;;###autoload
 (defun pictl-set-text (process text)

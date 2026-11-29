@@ -32,11 +32,6 @@
 
 (define-error 'pictl-test-prompt "An interactive prompt was reached")
 
-(defun pictl-test-env-without-socket ()
-  "Return `process-environment' without the PICTL_SOCKET entry."
-  (seq-remove (lambda (entry) (string-prefix-p "PICTL_SOCKET=" entry))
-              process-environment))
-
 (defmacro pictl-test-with-process (&rest body)
   "Run BODY with `process' bound to a tracked pipe PROCESS."
   (declare (indent 0) (debug t))
@@ -52,26 +47,18 @@
            ,@body)
        (delete-process process))))
 
-(ert-deftest pictl-test-socket-strips-at ()
-  (let ((pictl-socket "@pictl"))
-    (should (equal (pictl--socket-value) "pictl"))))
+(ert-deftest pictl-test-normalize-socket-strips-at ()
+  (should (equal (pictl--normalize-socket "@main") "main")))
 
-(ert-deftest pictl-test-socket-from-environment ()
-  (let ((pictl-socket nil)
-        (process-environment (cons "PICTL_SOCKET=from-env" process-environment)))
-    (should (equal (pictl--socket-value) "from-env"))))
+(ert-deftest pictl-test-normalize-socket-keeps-path ()
+  (should (equal (pictl--normalize-socket "/tmp/pictl.sock")
+                 "/tmp/pictl.sock")))
 
-(ert-deftest pictl-test-socket-keeps-path ()
-  (let ((pictl-socket "/tmp/pictl.sock"))
-    (should (equal (pictl--socket-value) "/tmp/pictl.sock"))))
+(ert-deftest pictl-test-normalize-socket-rejects-bad-name ()
+  (should-error (pictl--normalize-socket "a/b") :type 'user-error))
 
-(ert-deftest pictl-test-socket-rejects-bad-name ()
-  (let ((pictl-socket "a/b"))
-    (should-error (pictl--socket-value) :type 'user-error)))
-
-(ert-deftest pictl-test-socket-rejects-empty ()
-  (let ((pictl-socket ""))
-    (should-error (pictl--socket-value) :type 'user-error)))
+(ert-deftest pictl-test-normalize-socket-rejects-empty ()
+  (should-error (pictl--normalize-socket "") :type 'user-error))
 
 (ert-deftest pictl-test-request-line ()
   (let* ((line (pictl--request-line 7 "editor.set" '((text . "hi"))))
@@ -202,16 +189,11 @@
   (pictl-test-with-process
     (should (eq (pictl-connect "test") process))))
 
-(ert-deftest pictl-test-connect-uses-default-socket ()
-  (pictl-test-with-process
-    (let ((pictl-socket "test"))
-      (should (eq (pictl-connect) process)))))
+(ert-deftest pictl-test-connect-requires-a-socket ()
+  (should-error (pictl-connect nil) :type 'user-error))
 
-(ert-deftest pictl-test-connect-uses-environment ()
-  (pictl-test-with-process
-    (let ((pictl-socket nil)
-          (process-environment (cons "PICTL_SOCKET=test" process-environment)))
-      (should (eq (pictl-connect) process)))))
+(ert-deftest pictl-test-request-requires-a-connection ()
+  (should-error (pictl-request nil "state") :type 'user-error))
 
 (ert-deftest pictl-test-connection-socket-names-connection ()
   (pictl-test-with-process
@@ -230,23 +212,35 @@
         (should-error (pictl--ensure-process process) :type 'pictl-error)
       (delete-process process))))
 
-(ert-deftest pictl-test-read-process-uses-only-live-instance ()
+(ert-deftest pictl-test-read-process-uses-lone-instance ()
   (pictl-test-with-process
-    (let ((pictl-socket "test"))
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (&rest _) (signal 'pictl-test-prompt nil))))
       (should (eq (pictl--read-process) process)))))
 
-(ert-deftest pictl-test-read-process-uses-lone-instance-without-default ()
+(ert-deftest pictl-test-read-process-prompts-among-instances ()
   (pictl-test-with-process
-    (let ((pictl-socket nil)
-          (process-environment (pictl-test-env-without-socket)))
-      (should (eq (pictl--read-process) process)))))
+    (let ((other (make-pipe-process :name "pictl-test-other"
+                                    :buffer nil
+                                    :noquery t
+                                    :sentinel #'ignore))
+          asked)
+      (unwind-protect
+          (progn
+            (process-put other 'pictl--socket "other")
+            (cl-letf (((symbol-function 'completing-read)
+                       (lambda (_prompt collection &rest _)
+                         (setq asked collection)
+                         "other")))
+              (should (eq (pictl--read-process) other)))
+            (should (equal (sort (copy-sequence asked) #'string<)
+                           '("other" "test"))))
+        (delete-process other)))))
 
-(ert-deftest pictl-test-read-process-keeps-configured-socket ()
-  (pictl-test-with-process
-    (let ((pictl-socket "elsewhere"))
-      (cl-letf (((symbol-function 'completing-read)
-                 (lambda (&rest _) (signal 'pictl-test-prompt nil))))
-        (should-error (pictl--read-process) :type 'pictl-test-prompt)))))
+(ert-deftest pictl-test-read-process-prompts-when-none-live ()
+  (cl-letf (((symbol-function 'completing-read)
+             (lambda (&rest _) (signal 'pictl-test-prompt nil))))
+    (should-error (pictl--read-process) :type 'pictl-test-prompt)))
 
 (provide 'pictl-test)
 ;;; pictl-test.el ends here

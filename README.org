@@ -7,10 +7,17 @@ It sets and submits the Pi prompt draft and mirrors and answers the extension di
 * Setup
 
 Start Pi with an abstract socket name in =PICTL_SOCKET=.
-The name is up to you; =pictl= is a good default.
+The name is up to you, and Pi listens only while the variable is set.
 
 #+begin_src shell
-PICTL_SOCKET=pictl pi
+PICTL_SOCKET=main pi
+#+end_src
+
+Emacs never reads =PICTL_SOCKET=.
+That variable controls the Pi side, and the Emacs side names the same socket itself.
+
+#+begin_src emacs-lisp
+(pictl-connect "main")
 #+end_src
 
 Emacs cannot address an abstract Unix socket directly: its =make-network-process= copies the service string up to the first NUL.
@@ -20,27 +27,20 @@ Install [[https://www.dest-unreach.org/socat/][socat]], or use the Nix package, 
 A socket value that starts with =/= is a filesystem path and connects without socat.
 The Pi extension binds the abstract namespace, so a path needs a server that binds one.
 
-The package reads =PICTL_SOCKET= by default, and =pictl-socket= overrides it or names a filesystem path.
-Both only name the default instance; see [[*Several instances]] for more.
-
-#+begin_src emacs-lisp
-(setopt pictl-socket "pictl")
-#+end_src
-
 * Several instances
 
 Each Pi gets its own socket name:
 
 #+begin_src shell
-PICTL_SOCKET=pictl-a pi
-PICTL_SOCKET=pictl-b pi
+PICTL_SOCKET=main pi
+PICTL_SOCKET=scratch pi
 #+end_src
 
 =pictl-connect= returns a connection, and connects on demand when none is live yet:
 
 #+begin_src emacs-lisp
-(let ((second (pictl-connect "pictl-b")))
-  (pictl-set-text second "work on the second session"))
+(let ((scratch (pictl-connect "scratch")))
+  (pictl-set-text scratch "work on the second session"))
 #+end_src
 
 =pictl-instances= lists the live connections.
@@ -53,8 +53,9 @@ Every command takes a connection as its first argument, so a loop over the insta
 
 A connection object that died is reopened on its socket by the next request, so a handle survives a Pi restart.
 
-Interactively the commands use the only live connection, and otherwise complete over the live socket names with =pictl-socket= preselected.
-A name that is not connected yet is connected on demand, and a configured =pictl-socket= is never silently bypassed.
+Interactively the commands use the only live connection, and otherwise complete over the live socket names.
+With none live they prompt for a socket name.
+Nothing is discovered on the system: whoever starts Pi knows the name it gave it, so pass that name.
 
 * Commands
 
@@ -108,11 +109,10 @@ Use =run-at-time= for work that can block.
 
 =pictl-request= is the generic transport.
 It sends an operation on a connection, with optional fields, and returns the response alist.
-A connection of nil means the default socket.
 It signals =pictl-error= on an error response, a closed connection or a timeout.
 
 #+begin_src emacs-lisp
-(pictl-request (pictl-connect)
+(pictl-request (pictl-connect "main")
                "dialog.answer"
                '((dialogId . 3) (value . "B")))
 #+end_src
