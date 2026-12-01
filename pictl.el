@@ -20,7 +20,7 @@
 ;; Maintainer: Daniel Nagy <danielnagy@posteo.de>
 ;; Version: 0.1.0
 ;; Keywords: tools, processes
-;; Package-Requires: ((emacs "30.1"))
+;; Package-Requires: ((emacs "31.1"))
 ;; URL: https://github.com/nagy/emacs-pictl
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -61,7 +61,6 @@
 
 ;;; Code:
 
-(require 'cl-lib)
 (require 'json)
 (require 'seq)
 (require 'subr-x)
@@ -137,7 +136,7 @@ answers with an error, or when the connection fails or times out."
   "Send the live PROCESS the request OP with FIELDS and return the response.
 Signal `pictl-error' on a server error, a closed connection or a timeout."
   (let* ((process (pictl--ensure-process process))
-         (id (cl-incf pictl--next-id))
+         (id (incf pictl--next-id))
          (line (pictl--request-line id op fields))
          (cell (cons id nil))
          (deadline (+ (float-time) pictl-timeout)))
@@ -232,8 +231,8 @@ Signal `user-error' when VALUE is empty or not a plausible socket."
   (let ((process (condition-case err
                      (pictl--start-process socket)
                    (error
-                    (if (eq (car err) 'user-error)
-                        (signal (car err) (cdr err))
+                    (if (error-has-type-p err 'user-error)
+                        (signal err)
                       (signal 'pictl-error
                               (list (format "Pictl: cannot connect to %s: %s"
                                             socket
@@ -285,7 +284,7 @@ through socat, because Emacs cannot address the abstract namespace."
       (error
        (when (buffer-live-p stderr)
          (kill-buffer stderr))
-       (signal (car err) (cdr err))))
+       (signal err)))
     ;; Filters and sentinels only run from the event loop, so no output can
     ;; arrive before these properties are in place.
     (process-put process 'pictl--socket socket)

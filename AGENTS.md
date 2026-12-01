@@ -7,7 +7,7 @@ It edits and submits the Pi prompt draft, lists and answers extension dialogs, a
 dialog events through a hook.
 One Emacs can drive several Pi sessions: a connection is an ordinary Emacs process, and the
 commands take it as their first argument.
-Emacs 30.1 or newer.
+Emacs 31.1 or newer.
 License: AGPL-3.0-or-later.
 
 ## Layout
