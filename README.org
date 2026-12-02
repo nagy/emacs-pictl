@@ -2,23 +2,27 @@
 #+options: toc:2 num:t
 
 Emacs client for =pictl=, the control socket of a running Pi coding agent.
-It sets and submits the Pi prompt draft and mirrors and answers the extension dialogs the Pi TUI shows.
+It starts Pi, sets and submits the Pi prompt draft, and mirrors and answers the extension dialogs the Pi TUI shows.
 
 * Setup
 
-Start Pi with an abstract socket name in =PICTL_SOCKET=.
-The name is up to you, and Pi listens only while the variable is set.
-
-#+begin_src shell
-PICTL_SOCKET=main pi
-#+end_src
-
-Emacs never reads =PICTL_SOCKET=.
-That variable controls the Pi side, and the Emacs side names the same socket itself.
+Emacs starts Pi itself.
+=pictl-start-function= says how: a function of no arguments that launches one =pi=.
+=pictl-start= calls it inside =with-environment-variables=, so =PICTL_SOCKET= names the socket the session is started for, and a launcher that passes its environment on, such as a terminal emulator, tells Pi where to listen.
 
 #+begin_src emacs-lisp
-(pictl-connect "main")
+(setq pictl-start-function
+      (lambda () (start-process "pi" nil "foot" "pi")))
+(pictl-start "main")
 #+end_src
+
+A launcher may open an external terminal and return nothing.
+Emacs never reads Pi's standard input or output; it speaks the line protocol over the socket, which is what the socket is for.
+A launcher that does return a process hands =pictl-stop= something to kill.
+
+=pictl-start= returns a =pictl-instance=, and every command takes it as its first argument.
+It returns as soon as the launcher does; the socket is opened by the first request.
+A request issued before Pi listens fails with a connection error, and the instance stays registered, so repeat it once Pi is up.
 
 Emacs cannot address an abstract Unix socket directly: its =make-network-process= copies the service string up to the first NUL.
 The [[https://lists.gnu.org/archive/html/bug-gnu-emacs/2016-03/msg00898.html][Emacs bug #23068]] asks for abstract socket support.
@@ -29,33 +33,32 @@ The Pi extension binds the abstract namespace, so a path needs a server that bin
 
 * Several instances
 
-Each Pi gets its own socket name:
-
-#+begin_src shell
-PICTL_SOCKET=main pi
-PICTL_SOCKET=scratch pi
-#+end_src
-
-=pictl-connect= returns a connection, and connects on demand when none is live yet:
+Each Pi gets its own socket name, so start one per session:
 
 #+begin_src emacs-lisp
-(let ((scratch (pictl-connect "scratch")))
+(pictl-start "main")
+(let ((scratch (pictl-start "scratch")))
   (pictl-set-text scratch "work on the second session"))
 #+end_src
 
-=pictl-instances= lists the live connections.
-They are ordinary Emacs processes: =delete-process= closes one, and =pictl-connection-socket= names it.
-Every command takes a connection as its first argument, so a loop over the instances reaches all of them:
+=pictl-instances= lists the sessions this Emacs started, newest first, and =pictl-stop= closes one:
 
 #+begin_src emacs-lisp
 (mapc #'pictl-state (pictl-instances))
+(pictl-stop (car (pictl-instances)))
 #+end_src
 
-A connection object that died is reopened on its socket by the next request, so a handle survives a Pi restart.
+=pictl-stop= deletes the socket connection and kills the process the launcher returned, when it returned one.
+A launcher that opened a terminal returns no process, so the terminal stays open; close it yourself.
 
-Interactively the commands use the only live connection, and otherwise complete over the live socket names.
-With none live they prompt for a socket name.
-Nothing is discovered on the system: whoever starts Pi knows the name it gave it, so pass that name.
+Starting the same socket twice is a =user-error=.
+Nothing is discovered and nothing is adopted: a Pi that Emacs did not start has no instance, and no command connects to one.
+
+An instance whose socket connection dies leaves =pictl-instances=, because its Pi is gone, and the process the launcher returned is killed with it.
+A connect attempt that never delivered is not a death: the instance stays, only its socket slot is cleared.
+The next command therefore needs a new =pictl-start= only after a real connection was lost, not after a request that came too early.
+
+Interactively the commands use the only instance, and otherwise complete over the socket names.
 
 * Commands
 
@@ -86,7 +89,7 @@ The first answer, local or remote, wins; the other side receives =already_answer
 
 =pictl-event-functions= receives every event as a parsed alist.
 The important events are =dialog.open= and =dialog.close=.
-Each alist also carries =pictl-process=, the connection that sent it.
+Each alist also carries =pictl-instance=, the session that sent it, and =pictl-process=, that session's socket connection.
 A future UI can build on the hook; =pictl-event-log= is a minimal example:
 
 #+begin_src emacs-lisp
@@ -98,7 +101,7 @@ An event from one of several instances names its sender:
 #+begin_src emacs-lisp
 (defun my-pictl-event (event)
   (message "%s: %s"
-           (pictl-connection-socket (alist-get 'pictl-process event))
+           (pictl-instance-socket (alist-get 'pictl-instance event))
            (alist-get 'event event)))
 #+end_src
 
@@ -108,13 +111,12 @@ Use =run-at-time= for work that can block.
 * Library
 
 =pictl-request= is the generic transport.
-It sends an operation on a connection, with optional fields, and returns the response alist.
+It sends an operation on an instance, with optional fields, and returns the response alist.
 It signals =pictl-error= on an error response, a closed connection or a timeout.
 
 #+begin_src emacs-lisp
-(pictl-request (pictl-connect "main")
-               "dialog.answer"
-               '((dialogId . 3) (value . "B")))
+(let ((pi (pictl-start "main")))
+  (pictl-request pi "dialog.answer" '((dialogId . 3) (value . "B"))))
 #+end_src
 
 The protocol is newline-delimited JSON.

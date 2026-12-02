@@ -3,18 +3,19 @@
 ## Purpose
 
 `pictl.el`: Emacs Lisp client for the `pictl` control socket of a running Pi TUI.
-It edits and submits the Pi prompt draft, lists and answers extension dialogs, and exposes
-dialog events through a hook.
-One Emacs can drive several Pi sessions: a connection is an ordinary Emacs process, and the
+It starts Pi, edits and submits the Pi prompt draft, lists and answers extension dialogs, and
+exposes dialog events through a hook.
+One Emacs can drive several Pi sessions: an instance is a `pictl-instance` struct, and the
 commands take it as their first argument.
 Emacs 31.1 or newer.
 License: AGPL-3.0-or-later.
 
 ## Layout
 
-- `pictl.el` — transport, JSON protocol, commands, and the event hook.
+- `pictl.el` — transport, JSON protocol, lifecycle, commands, and the event hook.
 - `test/pictl-test.el` — ERT suite for socket resolution, request encoding, response dispatch,
-  event hooks, and connection state. A pipe process stands in for a connection.
+  event hooks, instance state, and the start and stop lifecycle. A pipe process stands in for a
+  transport.
 - `flake.nix` — `nagy.emacs` config of `github:nagy/common`, which supplies `melpaBuild`, the ERT
   run, the lint gate and the dev shell; plus `checks.default`. It states nothing about the package itself: version, description,
   licence, homepage and maintainers come from the header of `pictl.el`, the socat pin is the
@@ -36,7 +37,7 @@ License: AGPL-3.0-or-later.
 
 ## Architecture
 
-A command calls `pictl--request` with a connection, which writes one JSON line and waits for the
+A command calls `pictl--request` with an instance, which writes one JSON line and waits for the
 response with a matching `id`.
 The process filter splits lines; responses fill a pending cell, and events go to
 `pictl-event-functions`.
@@ -63,27 +64,35 @@ Events carry `event`: `snapshot`, `dialog.open`, or `dialog.close`.
 
 ### State
 
-A connection is an Emacs process, and its socket is named by whoever asks for it: the package has
-no default socket and reads no environment variable.
-Per-connection state lives in process properties: `pictl--socket` marks the process as ours and
-names the socket, `pictl--buffer` holds the unparsed tail, `pictl--pending` an alist of request
-cells, `pictl--last-error` the last response that carried no request id, and
-`pictl--stderr-buffer` the socat diagnostics.
-`pictl-connection-socket` is the public reader, and `pictl-instances` enumerates `(process-list)`
-with it, so foreign processes never appear.
-`pictl--next-id` is the only global, and request ids are per connection in practice.
+An instance is a `pictl-instance` struct.
+Its socket is named by whoever starts it: the package has no default socket and never reads one
+from the environment, though it binds `PICTL_SOCKET` for the launcher.
+The struct holds the socket, the process the launcher returned, the transport, the unparsed tail,
+the pending request cells, the last response that carried no request id, and the socat
+diagnostics buffer together with the text saved from it.
+The only thing kept on a process is the `pictl--instance` property, the back-pointer from the
+transport to its struct; everything else lives in the struct.
+`pictl-instances` reads the global registry `pictl--instances`, which holds the structs that
+`pictl-start` created. Request ids are per connection in practice, so `pictl--next-id` and
+`pictl--instances` are the only globals.
 
-`pictl--connect` normalizes the socket, reuses a live connection for the same socket, and opens
-one otherwise.
-`pictl--ensure-process` reopens a dead handle on its recorded socket, so a stored connection
-survives a Pi restart; only death mid-request is reported as a closed connection.
-The sentinel releases what a dead process owns: it reads the socat diagnostics into
-`pictl--stderr-text` and kills the buffer, which no garbage collector would collect.
-`delete-process` closes a connection and runs that sentinel; there is no disconnect command.
+`pictl-start` normalizes the socket, refuses one that a registered instance already owns, calls
+`pictl-start-function` inside `with-environment-variables`, and registers the struct.
+The transport opens lazily, on the first request, in `pictl--transport`, which keeps it only while
+it lives.
+A connect attempt that never delivered is not a death: `pictl--transport` detaches the back-pointer
+before deleting the process, so the sentinel leaves the instance registered and the slot empty, and
+the next request tries again.
+The sentinel releases what a real transport death leaves behind: it reads the socat diagnostics into
+the struct, kills the buffer, which no garbage collector would collect, kills the launcher process
+that is still live, and reaps the instance from the registry, because nothing reconnects over a dead
+socket.
+`delete-process` runs that sentinel too; `pictl-stop` closes the transport, kills the launcher
+process and removes the instance.
 
-`pictl--read-process` picks the target of an interactive command: the only live connection without
-prompting, otherwise a prompt over the live socket names, which takes a free-form name when none
-is live.
+`pictl--read-instance` picks the target of an interactive command: the only instance without
+prompting, otherwise a prompt over the socket names.
+With none it signals `user-error`, because nothing is discovered and nothing outside is adopted.
 
 ## Rules
 
@@ -91,18 +100,26 @@ is live.
 - Keep the full AGPL-3.0-or-later header in every `.el` file.
 - The process filter must never signal: catch parse and hook errors, or one bad line stops the
   connection.
-- Keep one connection per socket value: `pictl--connect` searches `pictl-instances` before it
-  opens a new one.
-- Keep per-connection state in process properties named with a `pictl--` prefix, and release
-  buffers and other non-collectable resources in `pictl--sentinel`, which also runs on
-  `delete-process`. Do not add a global for what belongs to one connection.
-- Reject a process that is not a pictl connection instead of writing to it: `pictl-connection-socket`
-  is the marker test.
+- Keep one instance per socket value: `pictl-start` refuses a socket that a registered instance
+  already owns.
+- Keep per-instance state in the struct, never in process properties. The only property on a
+  process is `pictl--instance`, the back-pointer to the struct. Release buffers and other
+  non-collectable resources in `pictl--sentinel`, which also runs on `delete-process`. The
+  registry `pictl--instances` is a global on purpose: only `pictl-start` adds to it, and every
+  entry leaves when its transport dies or `pictl-stop` runs. A failed connect attempt reaps nothing.
+- Kill the launcher in `pictl--sentinel` when the transport dies: a tracked launcher process that
+  outlives the instance would be unreachable from `pictl-instances`.
+- Reject a value that is not a `pictl-instance` instead of writing to a process: `pictl-instance-p`
+  is the test.
 - Strip one leading `@` from an abstract name and accept only `[A-Za-z0-9_.-]+`; a value starting
   with `/` is a path. Reject anything else with `user-error`.
 - Name the socket explicitly. Never read `PICTL_SOCKET` or any other environment variable, never
   pick a default socket, and never scan for listeners: that variable configures the Pi side, and
-  the caller that started Pi knows the name it gave it. A nil socket is a `user-error`.
+  the caller that started Pi knows the name it gave it. The package only binds it, around the
+  `pictl-start-function` call. A nil socket is a `user-error`.
+- Keep `pictl-start-function` a function of no arguments, called inside
+  `with-environment-variables`: that is what lets a user start an external terminal, which owns
+  its child and cannot hand back a usable process. Accept that the launcher returns nothing.
 - Signal `pictl-error` for an error response, a closed connection, or a timeout. Never return a
   partial response alist.
 - JSON false is `:json-false`; nil encodes as null. Confirm answers and parsed false values use
@@ -114,7 +131,7 @@ is live.
   `URL:`, `Version:` and `Maintainer:` are where `meta` comes from, and a missing `Version:` or an
   address that nixpkgs does not know stops the build.
 - Tests stay transport-independent: no Pi process, no socat, no network. A pipe process stands in
-  for a connection.
+  for a transport, and a launcher is a `cl-letf' of `pictl-start-function`.
 - Do not require Magit, Projectile, or any third-party Elisp. The package uses Emacs built-ins and
   socat only.
 
@@ -125,10 +142,10 @@ is live.
   for flags. Keep the first line under 80 columns.
 - A command that changes the draft prints one short `message`; a library function returns the
   response alist.
-- Every public function that talks to Pi takes the connection from `pictl-connect` as its first
-  argument; an interactive form reads it with `pictl--read-process`.
-- Event hooks receive the parsed alist. Do not assume more than `event` and `pictl-process`;
-  inspect the payload.
+- Every public function that talks to Pi takes the instance as its first argument; an interactive
+  form reads it with `pictl--read-instance`.
+- Event hooks receive the parsed alist. Do not assume more than `event`, `pictl-instance` and
+  `pictl-process`; inspect the payload.
 - Keep event hooks fast. They run inside the process filter; defer blocking work with
   `run-at-time`.
 - Use `json-encode` and `json-parse-string`; no third-party JSON library.
@@ -139,8 +156,6 @@ is live.
 - Add a friendly rpiv `answers` command; `pictl-answer-dialog` currently takes a raw JSON value for
   custom dialogs.
 - Add a transient or minor-mode keymap for the commands.
-- Start Pi from Emacs, so the name reaches `pictl-connect` from the process it launched rather than
-  from typing.
 - Add direct filesystem-socket support to the Pi extension only if Emacs needs it; today socat is
   the bridge.
 
