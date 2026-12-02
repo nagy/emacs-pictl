@@ -1,66 +1,120 @@
-#+title:   pictl.el — control a Pi terminal from Emacs
-#+options: toc:2 num:t
+#+title:   pictl.el — control Pi coding-agent sessions from Emacs
+#+options: toc:2
 
-Emacs client for =pictl=, the control socket of a running Pi coding agent.
-It starts Pi, sets and submits the Pi prompt draft, and mirrors and answers the extension dialogs the Pi TUI shows.
+=pictl.el= is an Emacs client for =pictl=, the control socket of a Pi coding agent.
+It launches Pi, edits and submits the Pi prompt draft, and lists, displays, and answers the extension dialogs the Pi TUI shows.
+One Emacs can drive several Pi sessions.
 
-* Setup
+Use it to send text from any Emacs buffer to Pi without copying and pasting, while Pi keeps running in its own terminal.
 
-Emacs starts Pi itself.
-=pictl-start-function= says how: a function of no arguments that launches one =pi=.
-=pictl-start= calls it inside =with-environment-variables=, so =PICTL_SOCKET= names the socket the session is started for, and a launcher that passes its environment on, such as a terminal emulator, tells Pi where to listen.
+* Requirements
+
+- Emacs 31.1 or later.
+- Pi with the =pictl= extension, which listens on the control socket.
+- [[https://www.dest-unreach.org/socat/][socat]] when using an abstract Unix socket.
+  The Nix package pins =socat= to its store path.
+  A filesystem socket connects without =socat=.
+
+Install =pictl.el= with your Emacs package setup, put it on =load-path=, and load it:
+
+#+begin_src emacs-lisp
+(require 'pictl)
+#+end_src
+
+* Quick start
+
+** 1. Configure a launcher
+
+=pictl-start-function= is a function of no arguments that launches one Pi process.
+This example uses =foot=; replace it with your terminal emulator:
 
 #+begin_src emacs-lisp
 (setq pictl-start-function
-      (lambda () (start-process "pi" nil "foot" "pi")))
-(pictl-start "main")
+      (lambda ()
+        (start-process "pi" nil "foot" "pi")))
 #+end_src
 
-A launcher may open an external terminal and return nothing.
-Emacs never reads Pi's standard input or output; it speaks the line protocol over the socket, which is what the socket is for.
-A launcher that does return a process hands =pictl-stop= something to kill.
+=pictl-start= calls the launcher with =PICTL_SOCKET= bound to the chosen socket name.
+A launcher that passes its environment on, such as a terminal emulator, tells Pi where to listen.
 
-=pictl-start= returns a =pictl-instance=, and every command takes it as its first argument.
-It returns as soon as the launcher does; the socket is opened by the first request.
-A request issued before Pi listens fails with a connection error, and the instance stays registered, so repeat it once Pi is up.
+** 2. Start a Pi session
 
-Emacs cannot address an abstract Unix socket directly: its =make-network-process= copies the service string up to the first NUL.
-The [[https://lists.gnu.org/archive/html/bug-gnu-emacs/2016-03/msg00898.html][Emacs bug #23068]] asks for abstract socket support.
-Until it lands, the package runs =socat - ABSTRACT-CONNECT:<name>= and speaks the line protocol over socat's standard input and output.
-Install [[https://www.dest-unreach.org/socat/][socat]], or use the Nix package, which pins it to the store path.
-A socket value that starts with =/= is a filesystem path and connects without socat.
-The Pi extension binds the abstract namespace, so a path needs a server that binds one.
+Run:
 
-* Several instances
+#+begin_example
+M-x pictl-start RET main RET
+#+end_example
 
-Each Pi gets its own socket name, so start one per session:
+Here =main= is a socket name you choose.
+From Lisp, use:
 
 #+begin_src emacs-lisp
 (pictl-start "main")
-(let ((scratch (pictl-start "scratch")))
-  (pictl-set-text scratch "work on the second session"))
 #+end_src
 
-=pictl-instances= lists the sessions this Emacs started, newest first, and =pictl-stop= closes one:
+The call returns a =pictl-instance= as soon as the launcher returns.
+The socket opens on the first request, so wait until Pi is listening before sending one.
 
-#+begin_src emacs-lisp
-(mapc #'pictl-state (pictl-instances))
-(pictl-stop (car (pictl-instances)))
-#+end_src
+** 3. Send text and submit it
 
-=pictl-stop= deletes the socket connection and kills the process the launcher returned, when it returned one.
-A launcher that opened a terminal returns no process, so the terminal stays open; close it yourself.
+1. Select text in an Emacs buffer.
+2. Run =M-x pictl-set-region=.
+   The region replaces the Pi prompt draft.
+3. Run =M-x pictl-submit=.
+   Pi submits the draft as if you had pressed Enter in its prompt.
 
-Starting the same socket twice is a =user-error=.
-Nothing is discovered and nothing is adopted: a Pi that Emacs did not start has no instance, and no command connects to one.
+If the first request arrives before Pi listens, it fails with a connection error.
+The instance stays registered; wait for Pi and repeat the command.
 
-An instance whose socket connection dies leaves =pictl-instances=, because its Pi is gone, and the process the launcher returned is killed with it.
-A connect attempt that never delivered is not a death: the instance stays, only its socket slot is cleared.
-The next command therefore needs a new =pictl-start= only after a real connection was lost, not after a request that came too early.
+Interactive commands use the only instance without prompting.
+With several instances, they ask for one by socket name.
 
-Interactively the commands use the only instance, and otherwise complete over the socket names.
+* Core concepts
 
-* Commands
+| Term        | Meaning                                                        |
+|-------------+----------------------------------------------------------------|
+| Pi session  | One running Pi coding agent.                                   |
+| Socket      | The local endpoint Emacs and Pi use to exchange messages.      |
+| Instance    | The Emacs handle for a session started by =pictl-start=.       |
+| Launcher    | The user-supplied function that starts Pi.                     |
+| Transport   | The socket connection, opened lazily by the first request.     |
+
+Every command that talks to Pi takes an instance as its first argument when called from Lisp.
+Interactive commands select the instance for you.
+
+* Everyday commands
+
+** Edit and submit the prompt
+
+| Command                | Action                                      |
+|------------------------+---------------------------------------------|
+| =pictl-set-region=     | Replace the Pi prompt draft with the region. |
+| =pictl-set-text=       | Prompt for text and replace the draft.       |
+| =pictl-insert-region=  | Insert the region at the Pi prompt cursor.   |
+| =pictl-insert-text=    | Prompt for text and insert it at the cursor. |
+| =pictl-submit=         | Submit the draft as if Enter were pressed.   |
+| =pictl-clear=          | Clear the draft.                             |
+
+** Inspect Pi and its dialogs
+
+| Command                | Action                                                  |
+|------------------------+---------------------------------------------------------|
+| =pictl-state=          | Print a one-line summary of the prompt and dialogs.      |
+| =pictl-list-dialogs=   | Return the open dialogs and, interactively, show their ids and kinds. |
+| =pictl-answer-dialog=  | Answer a dialog.                                         |
+| =pictl-cancel-dialog=  | Cancel a dialog.                                         |
+| =pictl-keys=           | Send key names such as =down= or =enter= to a custom dialog. |
+| =pictl-screen-dialog=  | Show the rendered dialog screen in =*pictl-dialog <socket>*=. |
+
+When answering a dialog, a select completes over its options, a confirm asks yes or no, and input and editor dialogs read a string.
+A custom or rpiv dialog reads a JSON value.
+Only the top dialog of a stack accepts commands.
+When a command prompts for a dialog, it offers only the answerable ones.
+
+A dialog can also be answered from the terminal while it is open.
+The first answer, local or remote, wins; the other side receives =already_answered=.
+
+** Suggested key bindings
 
 #+begin_src emacs-lisp
 (keymap-set global-map "C-c p s" #'pictl-set-region)
@@ -68,29 +122,79 @@ Interactively the commands use the only instance, and otherwise complete over th
 (keymap-set global-map "C-c p RET" #'pictl-submit)
 #+end_src
 
-- =pictl-set-region= replaces the Pi prompt draft with the region.
-- =pictl-set-text= prompts for a draft.
-- =pictl-insert-region= inserts the region at the Pi prompt cursor.
-- =pictl-insert-text= prompts for text to insert.
-- =pictl-submit= presses Enter in the Pi prompt.
-- =pictl-clear= clears the draft.
-- =pictl-state= prints a one-line summary.
-- =pictl-list-dialogs= returns the open dialogs and shows their ids and kinds.
-- =pictl-answer-dialog= answers a dialog.
-  A select completes over its options, a confirm asks yes or no, input and editor read a string, and a custom or rpiv dialog reads a JSON value.
-- =pictl-cancel-dialog= cancels a dialog.
-- =pictl-keys= sends key names such as =down= or =enter= to a custom dialog.
-- =pictl-screen-dialog= shows the rendered dialog screen in =*pictl-dialog <socket>*=.
+* Multiple instances
 
-A dialog can also be answered from the terminal while it is open.
-The first answer, local or remote, wins; the other side receives =already_answered=.
+Give each Pi session its own socket name:
+
+#+begin_src emacs-lisp
+(pictl-start "main")
+(let ((scratch (pictl-start "scratch")))
+  (pictl-set-text scratch "work on the second session"))
+#+end_src
+
+=pictl-instances= returns the sessions this Emacs started, newest first.
+Each element is a =pictl-instance=:
+
+#+begin_src emacs-lisp
+(mapc #'pictl-state (pictl-instances))
+#+end_src
+
+Pass an instance to =pictl-stop= to close its socket, remove it from =pictl-instances=, and kill the process returned by the launcher, when there is one:
+
+#+begin_src emacs-lisp
+(pictl-stop (car (pictl-instances)))
+#+end_src
+
+An external terminal launcher often returns no process because the terminal owns Pi.
+In that case, close the terminal yourself.
+
+Starting the same socket twice signals =user-error=.
+Nothing is discovered and nothing is adopted: a Pi that Emacs did not start has no instance, and the commands do not connect to it.
+
+* Connection lifecycle and troubleshooting
+
+=pictl-start= returns before the socket connection opens.
+The first request opens it; later requests reuse it while it lives.
+
+- *Pi is not listening yet.*
+  The first request fails with a connection error, but the instance stays registered.
+  Wait for Pi and repeat the command.
+- *A connect attempt never delivers.*
+  This is not treated as a dead session.
+  The instance stays registered, its socket slot is cleared, and the next request tries again.
+- *An established socket connection dies.*
+  The instance leaves =pictl-instances=, and a launcher process that is still live is killed.
+  Start a new session with =pictl-start=.
+- *=pictl-stop= is called.*
+  Emacs closes the transport and removes the instance.
+  It kills the launcher process when the launcher returned one; an external terminal may remain open.
+
+* Socket transport
+
+An abstract socket name may contain letters, digits, =_=, =.=, and =-=.
+One optional leading =@= is accepted and stripped.
+A socket value that starts with =/= is a filesystem path.
+
+Emacs cannot address an abstract Unix socket directly: =make-network-process= copies the service string up to the first NUL.
+[[https://lists.gnu.org/archive/html/bug-gnu-emacs/2016-03/msg00898.html][Emacs bug #23068]] tracks abstract socket support.
+Until it lands, the package runs:
+
+#+begin_example
+socat - ABSTRACT-CONNECT:<name>
+#+end_example
+
+It then speaks the line protocol over socat's standard input and output.
+A filesystem path uses =make-network-process= with =:family 'local= and connects without socat.
+The Pi extension binds the abstract namespace, so a path needs a server that binds one.
 
 * Events
 
 =pictl-event-functions= receives every event as a parsed alist.
 The important events are =dialog.open= and =dialog.close=.
 Each alist also carries =pictl-instance=, the session that sent it, and =pictl-process=, that session's socket connection.
-A future UI can build on the hook; =pictl-event-log= is a minimal example:
+
+A future UI can build on the hook.
+=pictl-event-log= is a minimal example:
 
 #+begin_src emacs-lisp
 (add-hook 'pictl-event-functions #'pictl-event-log)
@@ -103,32 +207,40 @@ An event from one of several instances names its sender:
   (message "%s: %s"
            (pictl-instance-socket (alist-get 'pictl-instance event))
            (alist-get 'event event)))
+
+(add-hook 'pictl-event-functions #'my-pictl-event)
 #+end_src
 
 The hook runs inside the process filter, so keep it quick.
 Use =run-at-time= for work that can block.
 
-* Library
+* Library and protocol
 
 =pictl-request= is the generic transport.
-It sends an operation on an instance, with optional fields, and returns the response alist.
-It signals =pictl-error= on an error response, a closed connection or a timeout.
+It sends an operation on an instance, with optional fields, and returns the response alist:
 
 #+begin_src emacs-lisp
 (let ((pi (pictl-start "main")))
   (pictl-request pi "dialog.answer" '((dialogId . 3) (value . "B"))))
 #+end_src
 
+It signals =pictl-error= on an error response, a closed connection, or a timeout.
+It never returns a partial response alist.
+
 The protocol is newline-delimited JSON.
-See the =pictl= Pi extension for the operation list and the event shapes.
+Requests carry =id=, =op=, and operation fields.
+Responses echo =id= and =op= and carry =ok=; an error carries =code= and =message=.
+Events carry =event=.
+See the =pictl= Pi extension for the operation list and event shapes.
 
 * Security
 
 The socket lets a local process edit, submit, and answer tool-approval dialogs in the Pi session.
 Anyone who can connect has that power.
+
 Pi's abstract socket has no filesystem permission bit, so use it on a single-user host or isolate it in a network namespace.
 A filesystem path gets ordinary file permissions; keep it in a private directory.
 
 * License
 
-AGPL-3.0-or-later.
+[[file:LICENSE][AGPL-3.0-or-later]].
