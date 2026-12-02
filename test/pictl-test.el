@@ -42,6 +42,7 @@ real transport is."
                                      :sentinel #'pictl--sentinel))
          (instance (pictl--make-instance :socket socket
                                          :process process
+                                         :connected t
                                          :buffer ""
                                          :pending nil)))
     (process-put process 'pictl--instance instance)
@@ -125,7 +126,8 @@ instance alone."
 (ert-deftest pictl-test-handle-response ()
   (pictl-test-with-instance
     (setf (pictl-instance-pending instance) (list (cons 7 nil)))
-    (pictl--handle-line instance "{\"id\":7,\"ok\":true,\"text\":\"hi\"}")
+    (pictl--handle-line instance process
+                        "{\"id\":7,\"ok\":true,\"text\":\"hi\"}")
     (should (equal (alist-get 'text
                               (cdr (assoc 7
                                           (pictl-instance-pending
@@ -136,7 +138,7 @@ instance alone."
   (pictl-test-with-instance
     (let* ((seen nil)
            (pictl-event-functions (list (lambda (event) (push event seen)))))
-      (pictl--handle-line instance
+      (pictl--handle-line instance process
                           "{\"event\":\"dialog.open\",\"dialog\":{\"id\":3}}")
       (should (equal (alist-get 'event (car seen)) "dialog.open"))
       (should (equal (alist-get 'id (alist-get 'dialog (car seen))) 3))
@@ -167,7 +169,7 @@ instance alone."
 (ert-deftest pictl-test-handle-idless-error ()
   (pictl-test-with-instance
     (pictl--handle-line
-     instance
+     instance process
      "{\"ok\":false,\"error\":{\"code\":\"too_large\",\"message\":\"line exceeds 1 MiB\"}}")
     (should (equal (pictl-instance-last-error instance)
                    "line exceeds 1 MiB (too_large)"))))
@@ -217,6 +219,7 @@ instance alone."
                                       :sentinel #'ignore))
          (instance (pictl--make-instance :socket "test"
                                          :start-process launcher
+                                         :connected t
                                          :buffer ""
                                          :pending nil))
          (pictl--instances (list instance))
@@ -238,15 +241,27 @@ instance alone."
 (ert-deftest pictl-test-failed-connect-keeps-the-instance ()
   (let* ((instance (pictl--make-instance :socket "test" :buffer "" :pending nil))
          (pictl--instances (list instance))
+         (stderr (generate-new-buffer " *pictl-test-stderr*"))
          (dead (make-pipe-process :name "pictl-test-dead"
                                   :buffer nil
                                   :noquery t
                                   :sentinel #'pictl--sentinel)))
     (delete-process dead)
-    (cl-letf (((symbol-function 'pictl--open) (lambda (_instance) dead)))
-      (should-error (pictl--transport instance) :type 'pictl-error))
-    (should (equal (pictl-instances) (list instance)))
-    (should-not (pictl-instance-process instance))))
+    (setf (pictl-instance-stderr-buffer instance) stderr)
+    (with-current-buffer stderr
+      (insert "socat: Connection refused\n"))
+    (unwind-protect
+        (progn
+          (cl-letf (((symbol-function 'pictl--open)
+                     (lambda (_instance) dead)))
+            (should-error (pictl--transport instance) :type 'pictl-error))
+          (should (equal (pictl-instances) (list instance)))
+          (should-not (pictl-instance-process instance))
+          (should-not (buffer-live-p stderr))
+          (should (equal (pictl--stderr-text instance)
+                         ": socat: Connection refused")))
+      (when (buffer-live-p stderr)
+        (kill-buffer stderr)))))
 
 (ert-deftest pictl-test-stop-requires-an-instance ()
   (should-error (pictl-stop nil) :type 'user-error))
@@ -310,7 +325,8 @@ instance alone."
                                              :noquery t
                                              :sentinel #'pictl--sentinel)))
           (process-put transport 'pictl--instance instance)
-          (setf (pictl-instance-process instance) transport)
+          (setf (pictl-instance-process instance) transport
+                (pictl-instance-connected instance) t)
           (pictl-stop instance)
           (should-not (process-live-p launcher))
           (should-not (process-live-p transport))
@@ -373,6 +389,240 @@ instance alone."
     (cl-letf (((symbol-function 'completing-read)
                (lambda (&rest _) (signal 'pictl-test-prompt nil))))
       (should-error (pictl--read-instance) :type 'user-error))))
+
+(defun pictl-test-capture-request-id (instance)
+  "Return the request id INSTANCE uses, with a fake transport."
+  (let ((line nil))
+    (cl-letf (((symbol-function 'pictl--transport)
+               (lambda (_instance) (pictl-instance-process instance)))
+              ((symbol-function 'process-send-string)
+               (lambda (_process string) (setq line string)))
+              ((symbol-function 'accept-process-output)
+               (lambda (_process &rest _)
+                 (let* ((request (json-parse-string (string-trim line)
+                                                    :object-type 'alist))
+                        (id (alist-get 'id request))
+                        (cell (assoc id (pictl-instance-pending instance))))
+                   (setcdr cell (list (cons 'id id) (cons 'ok t)))))))
+      (pictl--request instance "state")
+      (alist-get 'id (json-parse-string (string-trim line)
+                                        :object-type 'alist)))))
+
+(ert-deftest pictl-test-normalize-socket-rejects-at-path ()
+  (should-error (pictl--normalize-socket "@/tmp/pictl.sock")
+                :type 'user-error))
+
+(ert-deftest pictl-test-request-line-rejects-reserved-fields ()
+  (should-error (pictl--request-line 1 "state" '((id . 2)))
+                :type 'user-error)
+  (should-error (pictl--request-line 1 "state" '((op . "state")))
+                :type 'user-error)
+  (should-error (pictl--request-line 1 "state" '(("id" . 2)))
+                :type 'user-error))
+
+(ert-deftest pictl-test-request-ids-are-per-instance ()
+  (pictl-test-with-instance
+    (should (= (pictl-test-capture-request-id instance) 1))
+    (should (= (pictl-test-capture-request-id instance) 2))
+    (let ((other (pictl-test-make-instance "other")))
+      (unwind-protect
+          (should (= (pictl-test-capture-request-id other) 1))
+        (delete-process (pictl-instance-process other))))))
+
+(ert-deftest pictl-test-answerable-dialogs-all-unfocused ()
+  (let ((dialogs '(((id . 1) (focused . :json-false))
+                   ((id . 2) (focused . :json-false)))))
+    (should-not (pictl--answerable-dialogs dialogs))))
+
+(ert-deftest pictl-test-read-dialog-fetches-once ()
+  (let ((calls 0)
+        (dialog '((id . 1) (kind . "confirm") (focused . t))))
+    (cl-letf (((symbol-function 'pictl-list-dialogs)
+               (lambda (_instance)
+                 (cl-incf calls)
+                 (list dialog))))
+      (should (eq (pictl--read-dialog nil) dialog))
+      (should (= calls 1)))))
+
+(ert-deftest pictl-test-event-hook-error-does-not-stop-later-hooks ()
+  (pictl-test-with-instance
+    (let ((seen nil))
+      (let ((pictl-event-functions
+             (list (lambda (_event) (error "Boom"))
+                   (lambda (event) (setq seen event)))))
+        (pictl--run-event instance '((event . "dialog.open")))
+        (should (equal (alist-get 'event seen) "dialog.open"))
+        (should (eq (alist-get 'pictl-instance seen) instance))
+        (should (eq (alist-get 'pictl-process seen) process))))))
+
+(ert-deftest pictl-test-filter-ignores-stale-process ()
+  (pictl-test-with-instance
+    (let ((stale (make-pipe-process :name "pictl-test-stale"
+                                    :buffer nil
+                                    :noquery t
+                                    :sentinel #'ignore)))
+      (unwind-protect
+          (progn
+            (process-put stale 'pictl--instance instance)
+            (pictl--filter stale "{\"id\":1")
+            (should (equal (pictl-instance-buffer instance) "")))
+        (delete-process stale)))))
+
+(ert-deftest pictl-test-filter-survives-malformed-line ()
+  (pictl-test-with-instance
+    (pictl--filter process "not json\n")
+    (should (equal (pictl-instance-buffer instance) ""))))
+
+(ert-deftest pictl-test-handle-line-marks-connected ()
+  (pictl-test-with-instance
+    (setf (pictl-instance-connected instance) nil)
+    (pictl--handle-line instance process "not json")
+    (should-not (pictl-instance-connected instance))
+    (pictl--handle-line instance process "{\"event\":\"snapshot\"}")
+    (should (pictl-instance-connected instance))))
+
+(ert-deftest pictl-test-sentinel-before-connect-keeps-instance ()
+  (let* ((launcher (make-pipe-process :name "pictl-test-launcher"
+                                      :buffer nil
+                                      :noquery t
+                                      :sentinel #'ignore))
+         (instance (pictl--make-instance :socket "test"
+                                         :start-process launcher
+                                         :buffer ""
+                                         :pending nil))
+         (pictl--instances (list instance))
+         (transport (make-pipe-process :name "pictl-test-transport"
+                                       :buffer nil
+                                       :noquery t
+                                       :sentinel #'pictl--sentinel))
+         (stderr (generate-new-buffer " *pictl-test-stderr*")))
+    (process-put transport 'pictl--instance instance)
+    (setf (pictl-instance-process instance) transport
+          (pictl-instance-stderr-buffer instance) stderr)
+    (with-current-buffer stderr
+      (insert "socat: Connection refused\n"))
+    (unwind-protect
+        (progn
+          (delete-process transport)
+          (should (equal (pictl-instances) (list instance)))
+          (should-not (pictl-instance-process instance))
+          (should-not (pictl-instance-connected instance))
+          (should (process-live-p launcher))
+          (should (eq (pictl-instance-start-process instance) launcher))
+          (should-not (buffer-live-p stderr))
+          (should (equal (pictl--stderr-text instance)
+                         ": socat: Connection refused")))
+      (when (process-live-p launcher)
+        (delete-process launcher))
+      (when (process-live-p transport)
+        (delete-process transport))
+      (when (buffer-live-p stderr)
+        (kill-buffer stderr)))))
+
+(ert-deftest pictl-test-stale-sentinel-does-not-clear-current-transport ()
+  (let* ((launcher (make-pipe-process :name "pictl-test-launcher"
+                                      :buffer nil
+                                      :noquery t
+                                      :sentinel #'ignore))
+         (current (make-pipe-process :name "pictl-test-current"
+                                     :buffer nil
+                                     :noquery t
+                                     :sentinel #'pictl--sentinel))
+         (stale (make-pipe-process :name "pictl-test-stale"
+                                   :buffer nil
+                                   :noquery t
+                                   :sentinel #'ignore))
+         (instance (pictl--make-instance :socket "test"
+                                         :start-process launcher
+                                         :process current
+                                         :connected t
+                                         :buffer ""
+                                         :pending nil))
+         (pictl--instances (list instance)))
+    (process-put current 'pictl--instance instance)
+    (delete-process stale)
+    (process-put stale 'pictl--instance instance)
+    (unwind-protect
+        (progn
+          (pictl--sentinel stale "finished\n")
+          (should (eq (pictl-instance-process instance) current))
+          (should (pictl-instance-connected instance))
+          (should (process-live-p launcher))
+          (should (equal (pictl-instances) (list instance))))
+      (when (process-live-p current)
+        (delete-process current))
+      (when (process-live-p launcher)
+        (delete-process launcher)))))
+
+(ert-deftest pictl-test-instances-returns-a-copy ()
+  (pictl-test-with-instance
+    (should (equal (pictl-instances) (list instance)))
+    (should-not (eq (pictl-instances) (pictl-instances)))))
+
+(ert-deftest pictl-test-transport-cleans-dead-current-before-reopen ()
+  (let* ((instance (pictl--make-instance :socket "test"
+                                         :buffer ""
+                                         :pending nil))
+         (pictl--instances (list instance))
+         (stderr (generate-new-buffer " *pictl-test-stderr*"))
+         (dead (make-pipe-process :name "pictl-test-dead-current"
+                                  :buffer nil
+                                  :noquery t
+                                  :sentinel #'ignore))
+         (opened (make-pipe-process :name "pictl-test-opened"
+                                    :buffer nil
+                                    :noquery t
+                                    :sentinel #'ignore)))
+    (delete-process dead)
+    (process-put dead 'pictl--instance instance)
+    (setf (pictl-instance-process instance) dead
+          (pictl-instance-stderr-buffer instance) stderr)
+    (with-current-buffer stderr
+      (insert "socat: old failure\n"))
+    (unwind-protect
+        (cl-letf (((symbol-function 'pictl--open)
+                   (lambda (_instance) opened))
+                  ((symbol-function 'accept-process-output) #'ignore))
+          (should (eq (pictl--transport instance) opened))
+          (should (eq (pictl-instance-process instance) opened))
+          (should (equal (pictl-instances) (list instance)))
+          (should-not (buffer-live-p stderr))
+          (should (equal (pictl--stderr-text instance)
+                         ": socat: old failure")))
+      (when (process-live-p opened)
+        (delete-process opened))
+      (when (buffer-live-p stderr)
+        (kill-buffer stderr)))))
+
+(ert-deftest pictl-test-transport-dead-established-does-not-reopen ()
+  (let* ((instance (pictl--make-instance :socket "test"
+                                         :connected t
+                                         :buffer ""
+                                         :pending nil))
+         (pictl--instances (list instance))
+         (dead (make-pipe-process :name "pictl-test-dead-established"
+                                  :buffer nil
+                                  :noquery t
+                                  :sentinel #'ignore))
+         (opened nil))
+    (delete-process dead)
+    (process-put dead 'pictl--instance instance)
+    (setf (pictl-instance-process instance) dead)
+    (cl-letf (((symbol-function 'pictl--open)
+               (lambda (_instance) (setq opened t))))
+      (should-error (pictl--transport instance) :type 'pictl-error))
+    (should-not opened)
+    (should-not (pictl-instances))
+    (should-not (pictl-instance-process instance))))
+
+(ert-deftest pictl-test-stop-kills-stderr-buffer ()
+  (let* ((instance (pictl--make-instance :socket "test"))
+         (pictl--instances (list instance))
+         (stderr (generate-new-buffer " *pictl-test-stderr*")))
+    (setf (pictl-instance-stderr-buffer instance) stderr)
+    (pictl-stop instance)
+    (should-not (buffer-live-p stderr))
+    (should-not (pictl-instances))))
 
 (provide 'pictl-test)
 ;;; pictl-test.el ends here

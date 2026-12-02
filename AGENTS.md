@@ -67,26 +67,31 @@ Events carry `event`: `snapshot`, `dialog.open`, or `dialog.close`.
 An instance is a `pictl-instance` struct.
 Its socket is named by whoever starts it: the package has no default socket and never reads one
 from the environment, though it binds `PICTL_SOCKET` for the launcher.
-The struct holds the socket, the process the launcher returned, the transport, the unparsed tail,
-the pending request cells, the last response that carried no request id, and the socat
-diagnostics buffer together with the text saved from it.
+The struct holds the socket, the process the launcher returned, the transport, whether that
+transport has delivered a valid protocol line, the next request id, the unparsed tail, the pending
+request cells, the last response that carried no request id, and the socat diagnostics buffer
+together with the text saved from it.
 The only thing kept on a process is the `pictl--instance` property, the back-pointer from the
 transport to its struct; everything else lives in the struct.
-`pictl-instances` reads the global registry `pictl--instances`, which holds the structs that
-`pictl-start` created. Request ids are per connection in practice, so `pictl--next-id` and
-`pictl--instances` are the only globals.
+`pictl-instances` returns a copy of the global registry `pictl--instances`, which holds the structs
+that `pictl-start` created. Request ids are per instance and live in the struct, so
+`pictl--instances` is the only global.
 
 `pictl-start` normalizes the socket, refuses one that a registered instance already owns, calls
 `pictl-start-function` inside `with-environment-variables`, and registers the struct.
 The transport opens lazily, on the first request, in `pictl--transport`, which keeps it only while
 it lives.
-A connect attempt that never delivered is not a death: `pictl--transport` detaches the back-pointer
-before deleting the process, so the sentinel leaves the instance registered and the slot empty, and
-the next request tries again.
+A transport counts as established only after it delivers a valid protocol line.
+A connect attempt that never delivered is not a death: the sentinel saves the socat diagnostics,
+kills the buffer, clears the transport slot, and leaves the instance registered and the launcher
+running, so the next request tries again.
+`pictl--transport` also detaches the back-pointer and releases the diagnostics buffer on its own
+failure path.
 The sentinel releases what a real transport death leaves behind: it reads the socat diagnostics into
 the struct, kills the buffer, which no garbage collector would collect, kills the launcher process
 that is still live, and reaps the instance from the registry, because nothing reconnects over a dead
 socket.
+A stale process never changes the current transport's state.
 `delete-process` runs that sentinel too; `pictl-stop` closes the transport, kills the launcher
 process and removes the instance.
 
@@ -107,12 +112,14 @@ With none it signals `user-error`, because nothing is discovered and nothing out
   non-collectable resources in `pictl--sentinel`, which also runs on `delete-process`. The
   registry `pictl--instances` is a global on purpose: only `pictl-start` adds to it, and every
   entry leaves when its transport dies or `pictl-stop` runs. A failed connect attempt reaps nothing.
-- Kill the launcher in `pictl--sentinel` when the transport dies: a tracked launcher process that
-  outlives the instance would be unreachable from `pictl-instances`.
+- Kill the launcher in `pictl--sentinel` when an established transport dies: a tracked launcher
+  process that outlives the instance would be unreachable from `pictl-instances`. A transport that
+  never delivered a protocol line leaves the launcher running for a retry.
 - Reject a value that is not a `pictl-instance` instead of writing to a process: `pictl-instance-p`
   is the test.
 - Strip one leading `@` from an abstract name and accept only `[A-Za-z0-9_.-]+`; a value starting
-  with `/` is a path. Reject anything else with `user-error`.
+  with `/` is a path. Check for the path before stripping `@`, so `@/` is not a path. Reject anything
+  else with `user-error`.
 - Name the socket explicitly. Never read `PICTL_SOCKET` or any other environment variable, never
   pick a default socket, and never scan for listeners: that variable configures the Pi side, and
   the caller that started Pi knows the name it gave it. The package only binds it, around the

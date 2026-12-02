@@ -96,7 +96,8 @@ the terminal owns the child process.  When it does return a process,
 `pictl-stop' kills that process too.  Starting a shell command that
 returns at once, such as `foot pi', leaves the terminal to itself; start
 it detached from a process that stays, or stop the terminal yourself."
-  :type 'function)
+  :type '(choice (const :tag "Unset" nil)
+                 function))
 
 (defcustom pictl-event-functions nil
   "Functions called with each event alist from pictl.
@@ -106,9 +107,6 @@ naming the session that sent it, and a `pictl-process' key naming that
 session's transport.  Keep the hook quick: it runs inside the process
 filter."
   :type 'hook)
-
-(defvar pictl--next-id 0
-  "Next request id.")
 
 (defvar pictl--instances nil
   "Pi sessions started by this Emacs, newest first.
@@ -123,15 +121,19 @@ it.")
 SOCKET is the normalized abstract name or filesystem path.  START-PROCESS
 is what `pictl-start-function' returned when it returned a process.
 PROCESS is the transport; it is nil until the first request opens it,
-and only a live one is kept.  BUFFER, PENDING, LAST-ERROR, STDERR-BUFFER
-and STDERR-TEXT belong to that transport.  BUFFER holds the unparsed
-tail, PENDING an alist of request id to a (ID . RESPONSE) cell,
-LAST-ERROR the last response that carried no request id, STDERR-BUFFER
-the socat diagnostics and STDERR-TEXT what the sentinel saved from that
-buffer before killing it."
+and only a live one is kept.  CONNECTED is non-nil once that transport
+has delivered a valid protocol line.  NEXT-ID is the last request id
+used on this instance.  BUFFER, PENDING, LAST-ERROR, STDERR-BUFFER and
+STDERR-TEXT belong to the transport.  BUFFER holds the unparsed tail,
+PENDING an alist of request id to a (ID . RESPONSE) cell, LAST-ERROR the
+last response that carried no request id, STDERR-BUFFER the socat
+diagnostics and STDERR-TEXT what the sentinel saved from that buffer
+before killing it."
   socket
   start-process
   process
+  connected
+  (next-id 0)
   buffer
   pending
   last-error
@@ -180,20 +182,27 @@ such as a terminal emulator, keeps running; close it yourself."
     (setq pictl--instances (delq instance pictl--instances))
     (when (process-live-p process)
       (delete-process process))
+    (pictl--save-stderr instance)
+    (setf (pictl-instance-process instance) nil
+          (pictl-instance-connected instance) nil
+          (pictl-instance-pending instance) nil
+          (pictl-instance-buffer instance) "")
     (when (process-live-p start)
       (delete-process start))
+    (setf (pictl-instance-start-process instance) nil)
     (message "Pictl: %s stopped" (pictl-instance-socket instance))))
 
 (defun pictl-instances ()
   "Return the Pi sessions this Emacs started, newest first.
-Each element is a `pictl-instance'."
-  pictl--instances)
+Each element is a `pictl-instance'.  The list is a copy."
+  (copy-sequence pictl--instances))
 
 (defun pictl-request (instance op &optional fields)
   "Send INSTANCE the request OP with FIELDS and return the response alist.
 INSTANCE is a `pictl-instance'.  FIELDS is an alist appended to the
-request object.  Signal `pictl-error' when the server answers with an
-error, or when the connection fails or times out."
+request object; it must not contain `id' or `op'.  Signal `pictl-error'
+when the server answers with an error, or when the connection fails or
+times out."
   (pictl--request instance op fields))
 
 (defun pictl--request (instance op &optional fields)
@@ -203,7 +212,7 @@ on a server error, a closed connection or a timeout."
   (unless (pictl-instance-p instance)
     (user-error "Pictl: no instance given"))
   (let* ((process (pictl--transport instance))
-         (id (incf pictl--next-id))
+         (id (incf (pictl-instance-next-id instance)))
          (line (pictl--request-line id op fields))
          (cell (cons id nil))
          (deadline (+ (float-time) pictl-timeout)))
@@ -252,19 +261,34 @@ cannot be reached."
       (signal 'pictl-error
               (list (format "Pictl: %s is no longer running"
                             (pictl-instance-socket instance)))))
+     (process
+      ;; The transport died before its sentinel ran.  Clean it up now so it
+      ;; cannot reap a newer transport later, then retry when the instance
+      ;; is still registered.
+      (pictl--sentinel process "client cleanup")
+      (if (memq instance pictl--instances)
+          (pictl--transport instance)
+        (signal 'pictl-error
+                (list (format "Pictl: %s is no longer running"
+                              (pictl-instance-socket instance))))))
      (t (let ((process (pictl--open instance)))
           ;; The slot goes in before the wait, so the filter and the sentinel
           ;; see the same instance the caller is about to use.
-          (setf (pictl-instance-process instance) process)
+          (setf (pictl-instance-process instance) process
+                (pictl-instance-connected instance) nil)
           (accept-process-output process 0.2)
           (if (process-live-p process)
               process
             (let ((stderr (pictl--stderr-text instance)))
               ;; A connect attempt that never delivered is not a dead
-              ;; session: drop the back-pointer, so the sentinel does not
-              ;; reap the instance and a later request can try again.
+              ;; session.  Release the diagnostics buffer here as well as
+              ;; in the sentinel, then leave the instance registered.
               (process-put process 'pictl--instance nil)
-              (setf (pictl-instance-process instance) nil)
+              (pictl--save-stderr instance)
+              (setf (pictl-instance-process instance) nil
+                    (pictl-instance-connected instance) nil
+                    (pictl-instance-pending instance) nil
+                    (pictl-instance-buffer instance) "")
               (delete-process process)
               (signal 'pictl-error
                       (list (format "Pictl: connection to %s failed%s"
@@ -272,7 +296,14 @@ cannot be reached."
                                     stderr))))))))))
 
 (defun pictl--request-line (id op fields)
-  "Return the JSON line for request ID, OP, and FIELDS."
+  "Return the JSON line for request ID, OP, and FIELDS.
+Signal `user-error' when FIELDS contains `id' or `op'."
+  (when (seq-some (lambda (field)
+                    (let ((key (car-safe field)))
+                      (or (eq key 'id) (eq key 'op)
+                          (equal key "id") (equal key "op"))))
+                  fields)
+    (user-error "Pictl: request fields must not contain `id' or `op'"))
   (concat (json-encode (append (list (cons 'id id)
                                      (cons 'op op))
                                fields))
@@ -297,10 +328,10 @@ cannot be reached."
 Signal `user-error' when VALUE is empty or not a plausible socket."
   (when (or (null value) (string-empty-p value))
     (user-error "Pictl: no socket given"))
-  (let ((value (if (string-prefix-p "@" value) (substring value 1) value)))
+  (let ((name (if (string-prefix-p "@" value) (substring value 1) value)))
     (cond
      ((string-prefix-p "/" value) value)
-     ((string-match-p "\\`[A-Za-z0-9_.-]+\\'" value) value)
+     ((string-match-p "\\`[A-Za-z0-9_.-]+\\'" name) name)
      (t (user-error "Pictl: invalid socket name %S" value)))))
 
 (defun pictl--open (instance)
@@ -362,6 +393,7 @@ through socat, because Emacs cannot address the abstract namespace."
     ;; slots are in place.
     (process-put process 'pictl--instance instance)
     (setf (pictl-instance-buffer instance) ""
+          (pictl-instance-connected instance) nil
           (pictl-instance-pending instance) nil
           (pictl-instance-last-error instance) nil
           (pictl-instance-stderr-buffer instance) stderr
@@ -377,20 +409,27 @@ process; the rest of the state lives in the struct."
 (defun pictl--filter (process chunk)
   "Accumulate PROCESS's CHUNK and dispatch every complete protocol line.
 The tail lives in the instance, so an event hook that sends a request and
-runs the filter again never has to share a local variable with this call."
-  (when-let* ((instance (pictl--instance-for-process process)))
-    (setf (pictl-instance-buffer instance)
-          (concat (pictl-instance-buffer instance) chunk))
-    (let (newline)
-      (while (setq newline (string-match "\n" (pictl-instance-buffer instance)))
-        (let ((line (substring (pictl-instance-buffer instance) 0 newline)))
+runs the filter again never has to share a local variable with this call.
+A stale process and a malformed line never signal out of the filter."
+  (condition-case err
+      (when-let* ((instance (pictl--instance-for-process process)))
+        (when (eq (pictl-instance-process instance) process)
           (setf (pictl-instance-buffer instance)
-                (substring (pictl-instance-buffer instance) (1+ newline)))
-          (unless (string-empty-p (string-trim line))
-            (pictl--handle-line instance line)))))))
+                (concat (pictl-instance-buffer instance) chunk))
+          (let (newline)
+            (while (setq newline (string-match "\n" (pictl-instance-buffer instance)))
+              (let ((line (substring (pictl-instance-buffer instance) 0 newline)))
+                (setf (pictl-instance-buffer instance)
+                      (substring (pictl-instance-buffer instance) (1+ newline)))
+                (unless (string-empty-p (string-trim line))
+                  (pictl--handle-line instance process line)))))))
+    (error
+     (message "Pictl: filter failed: %s" (error-message-string err)))))
 
-(defun pictl--handle-line (instance line)
-  "Dispatch INSTANCE's protocol LINE to a request or an event hook."
+(defun pictl--handle-line (instance process line)
+  "Dispatch INSTANCE's protocol line from PROCESS.
+The LINE fills a pending request cell or runs the event hook.  A valid
+line from the current transport also marks the connection as established."
   (condition-case err
       (let* ((line (string-remove-suffix "\r" line))
              (parsed (json-parse-string line
@@ -400,6 +439,9 @@ runs the filter again never has to share a local variable with this call."
                                         :false-object :json-false))
              (event (alist-get 'event parsed))
              (id (alist-get 'id parsed)))
+        (when (and (consp parsed)
+                   (eq (pictl-instance-process instance) process))
+          (setf (pictl-instance-connected instance) t))
         (cond
          (event (pictl--run-event instance parsed))
          (id (let ((cell (assoc id (pictl-instance-pending instance))))
@@ -415,42 +457,56 @@ runs the filter again never has to share a local variable with this call."
     (error
      (message "Pictl: bad line: %s" (error-message-string err)))))
 
+(defun pictl--run-event-hook (hook event)
+  "Run HOOK with EVENT, reporting an error without stopping the hook run.
+Return nil so `run-hook-wrapped' calls the remaining hooks."
+  (condition-case err
+      (funcall hook event)
+    (error
+     (message "Pictl: event hook %s failed: %s"
+              (if (symbolp hook) hook "anonymous")
+              (error-message-string err))))
+  nil)
+
 (defun pictl--run-event (instance event)
   "Run the event hooks for INSTANCE with EVENT.
 EVENT names INSTANCE under `pictl-instance' and its transport under
-`pictl-process'."
+`pictl-process'.  One failing hook does not stop the others."
   (let ((event (cons (cons 'pictl-instance instance)
                      (cons (cons 'pictl-process
                                  (pictl-instance-process instance))
                            event))))
-    (condition-case err
-        (run-hook-with-args 'pictl-event-functions event)
-      (error
-       (message "Pictl: event hook failed: %s" (error-message-string err))))))
+    (run-hook-wrapped 'pictl-event-functions
+                      #'pictl--run-event-hook
+                      event)))
 
 (defun pictl--sentinel (process _event)
   "Release what PROCESS owns once the transport has stopped.
 The socat diagnostics live in a buffer, and Emacs does not collect a
 buffer nobody kills, so read the text into the `stderr-text' slot for the
-error message and kill the buffer here.  The instance is reaped: it
-leaves `pictl-instances', because nothing reconnects over a dead socket,
-and the launcher process that still lives is killed with it, so a dead
-Pi leaves no terminal behind.  `delete-process' runs this sentinel too."
+error message and kill the buffer here.  A transport that never delivered
+a protocol line is a failed connect attempt: the instance stays
+registered and its launcher keeps running, so the next request can try
+again.  An established transport reaps the instance, because nothing
+reconnects over a dead socket, and kills the launcher that still lives.
+A stale process never changes the current transport's state.
+`delete-process' runs this sentinel too."
   (unless (process-live-p process)
     (when-let* ((instance (pictl--instance-for-process process)))
-      (let ((buffer (pictl-instance-stderr-buffer instance))
-            (start (pictl-instance-start-process instance)))
-        (when (buffer-live-p buffer)
-          (setf (pictl-instance-stderr-text instance)
-                (pictl--diagnostics buffer))
-          (kill-buffer buffer))
-        (when (process-live-p start)
-          (delete-process start))
-        (setf (pictl-instance-stderr-buffer instance) nil
-              (pictl-instance-start-process instance) nil
-              (pictl-instance-process instance) nil
-              (pictl-instance-pending instance) nil)
-        (setq pictl--instances (delq instance pictl--instances))))))
+      (when (eq (pictl-instance-process instance) process)
+        (let ((start (pictl-instance-start-process instance))
+              (connected (pictl-instance-connected instance)))
+          (pictl--save-stderr instance)
+          (setf (pictl-instance-process instance) nil
+                (pictl-instance-connected instance) nil
+                (pictl-instance-pending instance) nil
+                (pictl-instance-buffer instance) "")
+          (when connected
+            (when (process-live-p start)
+              (delete-process start))
+            (setf (pictl-instance-start-process instance) nil)
+            (setq pictl--instances
+                  (delq instance pictl--instances))))))))
 
 (defun pictl--diagnostics (buffer)
   "Return the socat diagnostics in BUFFER as a prefixed string, or an empty string.
@@ -465,6 +521,15 @@ those lines instead of reporting them as socat output."
                              "\n"))
                 "\n"))))
     (if (string-empty-p text) "" (format ": %s" text))))
+
+(defun pictl--save-stderr (instance)
+  "Save and kill INSTANCE's socat diagnostics buffer, when it has one."
+  (let ((buffer (pictl-instance-stderr-buffer instance)))
+    (when (buffer-live-p buffer)
+      (setf (pictl-instance-stderr-text instance)
+            (pictl--diagnostics buffer))
+      (kill-buffer buffer))
+    (setf (pictl-instance-stderr-buffer instance) nil)))
 
 (defun pictl--stderr-text (instance)
   "Return socat diagnostics for INSTANCE as a prefixed string.
@@ -572,34 +637,37 @@ When called interactively, also show their ids and kinds."
                 (format " — %s" title)
               ""))))
 
-(defun pictl--find-dialog (instance dialog-id)
-  "Return INSTANCE's open dialog with DIALOG-ID, or nil."
-  (seq-find (lambda (dialog)
-              (equal (alist-get 'id dialog) dialog-id))
-            (pictl-list-dialogs instance)))
-
 (defun pictl--answerable-dialogs (dialogs)
   "Return the dialogs in DIALOGS that the server accepts commands for.
 Only the top dialog of a stack can be answered, cancelled, keyed or
 rendered; the server marks it with `focused' t and rejects the rest with
-`not_top'.  Fall back to DIALOGS when the server sends no flag."
-  (or (seq-filter (lambda (dialog) (eq t (alist-get 'focused dialog)))
+`not_top'.  Fall back to DIALOGS only when no dialog carries the flag."
+  (if (seq-some (lambda (dialog) (assq 'focused dialog)) dialogs)
+      (seq-filter (lambda (dialog) (eq t (alist-get 'focused dialog)))
                   dialogs)
-      dialogs))
+    dialogs))
 
-(defun pictl--read-dialog-id (instance)
-  "Read the id of a dialog on INSTANCE the server will accept a command for."
-  (let ((dialogs (pictl--answerable-dialogs (pictl-list-dialogs instance))))
+(defun pictl--read-dialog (instance)
+  "Read an answerable dialog on INSTANCE and return it.
+Signal `user-error' when there is no open or no answerable dialog."
+  (let ((dialogs (pictl-list-dialogs instance)))
     (unless dialogs
       (user-error "Pictl: no open dialogs"))
-    (if (= 1 (length dialogs))
-        (alist-get 'id (car dialogs))
-      (let ((choices (mapcar (lambda (dialog)
-                               (cons (pictl--dialog-label dialog)
-                                     (alist-get 'id dialog)))
-                             dialogs)))
-        (cdr (assoc (completing-read "Dialog: " choices nil t)
-                    choices))))))
+    (let ((answerable (pictl--answerable-dialogs dialogs)))
+      (unless answerable
+        (user-error "Pictl: no answerable dialogs"))
+      (if (null (cdr answerable))
+          (car answerable)
+        (let ((choices (mapcar (lambda (dialog)
+                                 (cons (pictl--dialog-label dialog)
+                                       (alist-get 'id dialog)))
+                               answerable)))
+          (cdr (assoc (completing-read "Dialog: " choices nil t)
+                      choices)))))))
+
+(defun pictl--read-dialog-id (instance)
+  "Read the id of an answerable dialog on INSTANCE."
+  (alist-get 'id (pictl--read-dialog instance)))
 
 (defun pictl--read-answer (kind dialog)
   "Read an answer of KIND for DIALOG."
@@ -635,8 +703,8 @@ A select takes one of its option strings, a confirm takes t or
 dialog takes an arbitrary JSON value."
   (interactive
    (let* ((instance (pictl--read-instance))
-          (id (pictl--read-dialog-id instance))
-          (dialog (pictl--find-dialog instance id)))
+          (dialog (pictl--read-dialog instance))
+          (id (alist-get 'id dialog)))
      (list instance id (pictl--read-answer (alist-get 'kind dialog) dialog))))
   (pictl--request instance "dialog.answer"
                   (list (cons 'dialogId dialog-id)
