@@ -139,7 +139,8 @@ Each element is a =pictl-instance=:
 (mapc #'pictl-state (pictl-instances))
 #+end_src
 
-Pass an instance to =pictl-stop= to close its socket, remove it from =pictl-instances=, and kill the process returned by the launcher, when there is one:
+Pass an instance to =pictl-stop= to close its socket, remove it from =pictl-instances=, and kill the process returned by the launcher, when there is one.
+The session leaves =pictl-sessions= too, with its log:
 
 #+begin_src emacs-lisp
 (pictl-stop (car (pictl-instances)))
@@ -149,6 +150,7 @@ An external terminal launcher often returns no process because the terminal owns
 In that case, close the terminal yourself.
 
 Starting the same socket twice signals =user-error=.
+A session outlives its transport: when the socket dies, the session stays in =pictl-sessions= with its log, and =pictl-start= on that socket starts Pi again and appends to the same log.
 Nothing is discovered and nothing is adopted: a Pi that Emacs did not start has no instance, and the commands do not connect to it.
 
 * Connection lifecycle and troubleshooting
@@ -193,7 +195,27 @@ The Pi extension binds the abstract namespace, so a path needs a server that bin
 The important events are =dialog.open= and =dialog.close=.
 Each alist also carries =pictl-instance=, the session that sent it, and =pictl-process=, that session's socket connection.
 
-A future UI can build on the hook.
+Every event also joins the log of the session that received it, so a hook is not the only way to see one.
+=pictl-sessions= lists the sessions, and a session is a sequence over its events, newest first:
+
+#+begin_src emacs-lisp
+(let* ((pi (pictl-start "main"))
+       (session (pictl-instance-session pi)))
+  (seq-map #'pictl-event-kind session))
+#+end_src
+
+An event names its kind, the time it arrived, and the payload that Pi sent, and it answers =mapp= over those three fields:
+
+#+begin_src emacs-lisp
+(let ((event (seq-elt session 0)))
+  (list (map-elt event 'kind) (map-elt event 'time)))
+#+end_src
+
+=pictl-event-limit= caps the log at 1000 events by default and drops the oldest ones past it.
+Set it to nil to keep everything.
+
+The hook runs inside the process filter, so keep it quick.
+Use =run-at-time= for work that can block.
 =pictl-event-log= is a minimal example:
 
 #+begin_src emacs-lisp
@@ -210,9 +232,6 @@ An event from one of several instances names its sender:
 
 (add-hook 'pictl-event-functions #'my-pictl-event)
 #+end_src
-
-The hook runs inside the process filter, so keep it quick.
-Use =run-at-time= for work that can block.
 
 * Library and protocol
 

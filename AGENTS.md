@@ -4,18 +4,20 @@
 
 `pictl.el`: Emacs Lisp client for the `pictl` control socket of a running Pi TUI.
 It starts Pi, edits and submits the Pi prompt draft, lists and answers extension dialogs, and
-exposes dialog events through a hook.
-One Emacs can drive several Pi sessions: an instance is a `pictl-instance` struct, and the
-commands take it as their first argument.
+records the events that Pi sends.
+One Emacs can drive several Pi sessions: a session is a `pictl-session` struct that logs events and
+holds the instance of the current connection, and every command takes that instance as its first
+argument.
 Emacs 31.1 or newer.
 License: AGPL-3.0-or-later.
 
 ## Layout
 
-- `pictl.el` — transport, JSON protocol, lifecycle, commands, and the event hook.
+- `pictl.el` — transport, JSON protocol, lifecycle, sessions and their event log, commands, and the
+  event hook.
 - `test/pictl-test.el` — ERT suite for socket resolution, request encoding, response dispatch,
-  event hooks, instance state, and the start and stop lifecycle. A pipe process stands in for a
-  transport.
+  event hooks, instance and session state, the sequence and map methods, and the start and stop
+  lifecycle. A pipe process stands in for a transport.
 - `flake.nix` — `nagy.emacs` config of `github:nagy/common`, which supplies `melpaBuild`, the ERT
   run, the lint gate and the dev shell; plus `checks.default`. It states nothing about the package itself: version, description,
   licence, homepage and maintainers come from the header of `pictl.el`, the socat pin is the
@@ -99,14 +101,32 @@ process and removes the instance.
 prompting, otherwise a prompt over the socket names.
 With none it signals `user-error`, because nothing is discovered and nothing outside is adopted.
 
+### Sessions and events
+
+A session outlives the transports that reach Pi: the sentinel detaches a dead instance and the log
+stays, and `pictl-start` on the same socket revives the session with a new instance.
+Only `pictl-start` adds to `pictl--sessions`; `pictl-stop` removes from it.
+An event is what the socket delivered, parsed, with the arrival time and the kind that Pi put in its
+`event` field; it is logged before the hooks run, so a hook that prints a table finds the event
+that woke it.
+Both structures answer Emacs generic protocols rather than printing themselves: a session is a
+`seqp` over its events and an event is a `mapp` over its fields, so a table mode consumes them
+without an adapter layer.
+The seq methods are `seq-elt`, `seq-length`, `seq-do`, `seq-subseq`, `seq-copy`, `seq-into-sequence`
+and `seq-into`, which is the set that `seq.el` names for a new sequence type; everything else in
+`seq.el` builds on them.
+For a map, `map-do`, `map-elt`, `map-copy` and `mapp` are the ones to define, because `map-keys`,
+`map-values`, `map-pairs`, `map-length`, `map-empty-p`, `map-contains-key` and `map-apply` answer
+through `map-do`.
+
 ## Rules
 
 - Never silence a byte-compile warning. Fix it.
 - Keep the full AGPL-3.0-or-later header in every `.el` file.
 - The process filter must never signal: catch parse and hook errors, or one bad line stops the
   connection.
-- Keep one instance per socket value: `pictl-start` refuses a socket that a registered instance
-  already owns.
+- Keep one session per socket value: `pictl-start` refuses a socket that a live instance already
+  owns, and revives a session whose instance went away.
 - Keep per-instance state in the struct, never in process properties. The only property on a
   process is `pictl--instance`, the back-pointer to the struct. Release buffers and other
   non-collectable resources in `pictl--sentinel`, which also runs on `delete-process`. The
@@ -159,6 +179,9 @@ With none it signals `user-error`, because nothing is discovered and nothing out
 
 ## Open work
 
+- Add a table mode over a session, built on `nagy/emacs-list-mode`: a session is a `seqp` and an
+  event is a `mapp`, so the mode should need no adapter struct.  One buffer per session, with a
+  bookmark that names the socket and the row.
 - Add a dialog UI on `dialog.open` (minibuffer or `tabulated-list`).
 - Add a friendly rpiv `answers` command; `pictl-answer-dialog` currently takes a raw JSON value for
   custom dialogs.

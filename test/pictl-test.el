@@ -19,9 +19,10 @@
 ;;; Commentary:
 
 ;; ERT tests for the transport-independent helpers: socket resolution,
-;; request encoding, response and event dispatch, instance state, and the
-;; start and stop lifecycle.  A pipe process stands in for a transport, so
-;; no Pi, socat or network is involved.
+;; request encoding, response and event dispatch, instance state, the
+;; session and event structures, and the start and stop lifecycle.  A pipe
+;; process stands in for a transport, so no Pi, socat or network is
+;; involved.
 
 ;;; Code:
 
@@ -55,7 +56,8 @@ instance alone."
   (declare (indent 0) (debug t))
   `(let* ((instance (pictl-test-make-instance "test"))
           (process (pictl-instance-process instance))
-          (pictl--instances (list instance)))
+          (pictl--instances (list instance))
+          (pictl--sessions nil))
      (unwind-protect
          (progn ,@body)
        (mapc (lambda (each)
@@ -223,6 +225,7 @@ instance alone."
                                          :buffer ""
                                          :pending nil))
          (pictl--instances (list instance))
+         (pictl--sessions nil)
          (transport (make-pipe-process :name "pictl-test-transport"
                                        :buffer nil
                                        :noquery t
@@ -241,6 +244,7 @@ instance alone."
 (ert-deftest pictl-test-failed-connect-keeps-the-instance ()
   (let* ((instance (pictl--make-instance :socket "test" :buffer "" :pending nil))
          (pictl--instances (list instance))
+         (pictl--sessions nil)
          (stderr (generate-new-buffer " *pictl-test-stderr*"))
          (dead (make-pipe-process :name "pictl-test-dead"
                                   :buffer nil
@@ -269,7 +273,8 @@ instance alone."
 (ert-deftest pictl-test-start-binds-socket-for-the-launcher ()
   (let* (seen
          (pictl-start-function (lambda () (setq seen (getenv "PICTL_SOCKET"))))
-         (pictl--instances nil))
+         (pictl--instances nil)
+         (pictl--sessions nil))
     (let ((instance (pictl-start "main")))
       (should (equal seen "main"))
       (should (equal (pictl-instance-socket instance) "main"))
@@ -277,23 +282,27 @@ instance alone."
 
 (ert-deftest pictl-test-start-normalizes-socket ()
   (let ((pictl-start-function #'ignore)
-        (pictl--instances nil))
+        (pictl--instances nil)
+        (pictl--sessions nil))
     (should (equal (pictl-instance-socket (pictl-start "@main")) "main"))))
 
 (ert-deftest pictl-test-start-requires-a-socket ()
   (let ((pictl-start-function #'ignore)
-        (pictl--instances nil))
+        (pictl--instances nil)
+        (pictl--sessions nil))
     (should-error (pictl-start nil) :type 'user-error)))
 
 (ert-deftest pictl-test-start-requires-a-launcher ()
   (let ((pictl-start-function nil)
-        (pictl--instances nil))
+        (pictl--instances nil)
+        (pictl--sessions nil))
     (should-error (pictl-start "main") :type 'user-error)))
 
 (ert-deftest pictl-test-start-refuses-duplicate-socket ()
   (let* ((started 0)
          (pictl-start-function (lambda () (cl-incf started)))
-         (pictl--instances nil))
+         (pictl--instances nil)
+         (pictl--sessions nil))
     (pictl-start "main")
     (should-error (pictl-start "main") :type 'user-error)
     (should (= started 1))
@@ -305,7 +314,8 @@ instance alone."
                                       :noquery t
                                       :sentinel #'ignore))
          (pictl-start-function (lambda () launcher))
-         (pictl--instances nil))
+         (pictl--instances nil)
+         (pictl--sessions nil))
     (unwind-protect
         (should (eq (pictl-instance-start-process (pictl-start "main"))
                     launcher))
@@ -317,7 +327,8 @@ instance alone."
                                       :noquery t
                                       :sentinel #'ignore))
          (pictl-start-function (lambda () launcher))
-         (pictl--instances nil))
+         (pictl--instances nil)
+         (pictl--sessions nil))
     (unwind-protect
         (let* ((instance (pictl-start "main"))
                (transport (make-pipe-process :name "pictl-test-transport"
@@ -340,6 +351,7 @@ instance alone."
 (ert-deftest pictl-test-transport-opens-on-demand ()
   (let* ((instance (pictl--make-instance :socket "test" :buffer "" :pending nil))
          (pictl--instances (list instance))
+         (pictl--sessions nil)
          (opened (make-pipe-process :name "pictl-test-opened"
                                     :buffer nil
                                     :noquery t
@@ -491,6 +503,7 @@ instance alone."
                                          :buffer ""
                                          :pending nil))
          (pictl--instances (list instance))
+         (pictl--sessions nil)
          (transport (make-pipe-process :name "pictl-test-transport"
                                        :buffer nil
                                        :noquery t
@@ -538,7 +551,8 @@ instance alone."
                                          :connected t
                                          :buffer ""
                                          :pending nil))
-         (pictl--instances (list instance)))
+         (pictl--instances (list instance))
+         (pictl--sessions nil))
     (process-put current 'pictl--instance instance)
     (delete-process stale)
     (process-put stale 'pictl--instance instance)
@@ -564,6 +578,7 @@ instance alone."
                                          :buffer ""
                                          :pending nil))
          (pictl--instances (list instance))
+         (pictl--sessions nil)
          (stderr (generate-new-buffer " *pictl-test-stderr*"))
          (dead (make-pipe-process :name "pictl-test-dead-current"
                                   :buffer nil
@@ -600,6 +615,7 @@ instance alone."
                                          :buffer ""
                                          :pending nil))
          (pictl--instances (list instance))
+         (pictl--sessions nil)
          (dead (make-pipe-process :name "pictl-test-dead-established"
                                   :buffer nil
                                   :noquery t
@@ -618,11 +634,122 @@ instance alone."
 (ert-deftest pictl-test-stop-kills-stderr-buffer ()
   (let* ((instance (pictl--make-instance :socket "test"))
          (pictl--instances (list instance))
+         (pictl--sessions nil)
          (stderr (generate-new-buffer " *pictl-test-stderr*")))
     (setf (pictl-instance-stderr-buffer instance) stderr)
     (pictl-stop instance)
     (should-not (buffer-live-p stderr))
     (should-not (pictl-instances))))
+
+;;; Sessions and events
+
+(defun pictl-test-make-session (&rest kinds)
+  "Return a session holding the events named by KINDS, newest first."
+  (let ((session (pictl--make-session :socket "test")))
+    (dolist (kind kinds)
+      (push (pictl--make-event :kind kind
+                               :time 1.0
+                               :payload (list (cons 'event kind)))
+            (pictl-session-events session)))
+    session))
+
+(ert-deftest pictl-test-session-is-a-sequence ()
+  (let ((session (pictl-test-make-session "snapshot" "dialog.open")))
+    (should (seqp session))
+    (should (= 2 (seq-length session)))
+    (should (equal "dialog.open" (pictl-event-kind (seq-elt session 0))))
+    (should (equal '("dialog.open" "snapshot")
+                   (seq-map #'pictl-event-kind session)))
+    (should (equal '("snapshot")
+                   (seq-map #'pictl-event-kind
+                            (seq-filter (lambda (event)
+                                          (equal "snapshot"
+                                                 (pictl-event-kind event)))
+                                        session))))
+    (should (seq-empty-p (pictl-test-make-session)))
+    (should-not (eq session (seq-copy session)))
+    (should (equal '("snapshot")
+                   (seq-map #'pictl-event-kind (seq-subseq session 1))))
+    (should (equal 2 (length (seq-into session 'list))))))
+
+(ert-deftest pictl-test-event-is-a-map ()
+  (let ((event (pictl--make-event :kind "snapshot"
+                                  :time 3.5
+                                  :payload '((dialogs)))))
+    (should (mapp event))
+    (should (equal "snapshot" (map-elt event 'kind)))
+    (should (= 3.5 (map-elt event 'time)))
+    (should (equal '((dialogs)) (map-elt event 'payload)))
+    (should (eq 'fallback (map-elt event 'missing 'fallback)))
+    (should (equal '(kind time payload) (map-keys event)))
+    (should (= 3 (map-length event)))
+    (should (map-contains-key event 'payload))
+    (should-not (map-contains-key event 'nope))
+    (should-not (map-empty-p event))))
+
+(ert-deftest pictl-test-event-joins-the-session-log ()
+  (pictl-test-with-instance
+    (let ((session (pictl--make-session :socket "test")))
+      (setf (pictl-instance-session instance) session)
+      (pictl--run-event instance '((event . "dialog.open") (dialogs)))
+      (should (equal '("dialog.open")
+                     (seq-map #'pictl-event-kind session)))
+      (should (equal '((event . "dialog.open") (dialogs))
+                     (pictl-event-payload (seq-elt session 0))))
+      (should (numberp (pictl-event-time (seq-elt session 0)))))))
+
+(ert-deftest pictl-test-event-log-drops-the-oldest ()
+  (pictl-test-with-instance
+    (let ((session (pictl--make-session :socket "test"))
+          (pictl-event-limit 2))
+      (setf (pictl-instance-session instance) session)
+      (dolist (kind '("one" "two" "three"))
+        (pictl--run-event instance (list (cons 'event kind))))
+      (should (equal '("three" "two")
+                     (seq-map #'pictl-event-kind session))))))
+
+(ert-deftest pictl-test-event-log-keeps-everything-without-a-limit ()
+  (pictl-test-with-instance
+    (let ((session (pictl--make-session :socket "test"))
+          (pictl-event-limit nil))
+      (setf (pictl-instance-session instance) session)
+      (dolist (kind '("one" "two" "three"))
+        (pictl--run-event instance (list (cons 'event kind))))
+      (should (= 3 (seq-length session))))))
+
+(ert-deftest pictl-test-sentinel-keeps-the-session ()
+  (pictl-test-with-instance
+    (let ((session (pictl--make-session :socket "test")))
+      (setf (pictl-instance-session instance) session
+            (pictl-session-instance session) instance)
+      (setq pictl--sessions (list session))
+      (delete-process process)
+      (should (equal (list session) (pictl-sessions)))
+      (should-not (pictl-session-instance session))
+      (should-not (pictl-instances)))))
+
+(ert-deftest pictl-test-start-revives-a-dead-session ()
+  (let* ((session (pictl--make-session :socket "main"))
+         (pictl--sessions (list session))
+         (pictl--instances nil)
+         (pictl-start-function #'ignore))
+    (push (pictl--make-event :kind "snapshot" :time 1.0 :payload '((event . "snapshot")))
+          (pictl-session-events session))
+    (let ((instance (pictl-start "main")))
+      (should (equal (list session) (pictl-sessions)))
+      (should (eq instance (pictl-session-instance session)))
+      (should (eq session (pictl-instance-session instance)))
+      (should (= 1 (seq-length session))))))
+
+(ert-deftest pictl-test-stop-removes-the-session ()
+  (let* ((pictl-start-function #'ignore)
+         (pictl--instances nil)
+         (pictl--sessions nil)
+         (instance (pictl-start "main")))
+    (should (= 1 (length (pictl-sessions))))
+    (pictl-stop instance)
+    (should-not (pictl-sessions))
+    (should-not (pictl-instance-session instance))))
 
 (provide 'pictl-test)
 ;;; pictl-test.el ends here

@@ -65,6 +65,7 @@
 
 (require 'cl-lib)
 (require 'json)
+(require 'map)
 (require 'seq)
 (require 'subr-x)
 
@@ -108,12 +109,26 @@ session's transport.  Keep the hook quick: it runs inside the process
 filter."
   :type 'hook)
 
+(defcustom pictl-event-limit 1000
+  "Number of events kept in the log of one session.
+An event is one `snapshot', `dialog.open' or `dialog.close' that Pi sent,
+and the log is what a table over the session prints.  Past this limit the
+oldest events go.  A value of nil keeps every event, and the log of a long
+session then grows without a bound."
+  :type '(choice (const :tag "Unlimited" nil) integer))
+
 (defvar pictl--instances nil
   "Pi sessions started by this Emacs, newest first.
 Every entry came from `pictl-start', which is why the registry can be a
 global: nothing is adopted from outside.  An entry leaves the list when
 its transport dies or `pictl-stop' runs.  Use `pictl-instances' to read
 it.")
+
+(defvar pictl--sessions nil
+  "Pi sessions started by this Emacs, newest first.
+A session outlives the transports that reach Pi: its log is still
+worth reading once the socket is gone.  `pictl-start' adds to the list
+and `pictl-stop' removes from it.  Use `pictl-sessions' to read it.")
 
 (cl-defstruct (pictl-instance (:constructor pictl--make-instance)
                               (:copier nil))
@@ -122,17 +137,19 @@ SOCKET is the normalized abstract name or filesystem path.  START-PROCESS
 is what `pictl-start-function' returned when it returned a process.
 PROCESS is the transport; it is nil until the first request opens it,
 and only a live one is kept.  CONNECTED is non-nil once that transport
-has delivered a valid protocol line.  NEXT-ID is the last request id
-used on this instance.  BUFFER, PENDING, LAST-ERROR, STDERR-BUFFER and
-STDERR-TEXT belong to the transport.  BUFFER holds the unparsed tail,
-PENDING an alist of request id to a (ID . RESPONSE) cell, LAST-ERROR the
-last response that carried no request id, STDERR-BUFFER the socat
-diagnostics and STDERR-TEXT what the sentinel saved from that buffer
-before killing it."
+has delivered a valid protocol line.  SESSION is the `pictl-session'
+that this connection belongs to and that logs its events.  NEXT-ID is
+the last request id used on this instance.  BUFFER, PENDING,
+LAST-ERROR, STDERR-BUFFER and STDERR-TEXT belong to the transport.
+BUFFER holds the unparsed tail, PENDING an alist of request id to a
+(ID . RESPONSE) cell, LAST-ERROR the last response that carried no
+request id, STDERR-BUFFER the socat diagnostics and STDERR-TEXT what
+the sentinel saved from that buffer before killing it."
   socket
   start-process
   process
   connected
+  session
   (next-id 0)
   buffer
   pending
@@ -142,6 +159,104 @@ before killing it."
 
 (define-error 'pictl-error "Pictl error")
 
+;;; Sessions and their events
+
+(cl-defstruct (pictl-event (:constructor pictl--make-event)
+                           (:copier nil))
+  "One event that a Pi session received.
+KIND is the `event' string of the protocol, such as `snapshot' or
+`dialog.open'.  TIME is `float-time' when the line arrived.  PAYLOAD is
+the parsed alist as Pi sent it.
+
+An event is a map over those three fields, so `map-elt' reads one field
+by name and `map-keys' names them all."
+  kind
+  time
+  payload)
+
+(cl-defstruct (pictl-session (:constructor pictl--make-session)
+                             (:copier nil))
+  "One Pi session, which outlives the transports that reach Pi.
+SOCKET is the normalized abstract name or filesystem path, and it is the
+identity of the session: two sessions never share one.  INSTANCE is the
+`pictl-instance' of the current connection, or nil while the first
+request has not opened one and after the transport died.  EVENTS is the
+log, newest first, capped by `pictl-event-limit'.
+
+A session is a sequence over its events, so `seq-do' walks the log and
+`seq-filter' picks from it."
+  socket
+  instance
+  events)
+
+(cl-defmethod seqp ((_session pictl-session))
+  "Return non-nil, because a session answers the other seq generics."
+  t)
+
+(cl-defmethod seq-elt ((session pictl-session) n)
+  "Return the event of SESSION at N, counting the newest first."
+  (nth n (pictl-session-events session)))
+
+(cl-defmethod seq-length ((session pictl-session))
+  "Return the number of events in SESSION."
+  (length (pictl-session-events session)))
+
+(cl-defmethod seq-do (function (session pictl-session))
+  "Call FUNCTION with each event of SESSION and return SESSION."
+  (mapc function (pictl-session-events session))
+  session)
+
+(cl-defmethod seq-subseq ((session pictl-session) start &optional end)
+  "Return the events of SESSION from START to END."
+  (seq-subseq (pictl-session-events session) start end))
+
+(cl-defmethod seq-copy ((session pictl-session))
+  "Return a copy of SESSION whose log is a copy as well."
+  (pictl--make-session
+   :socket (pictl-session-socket session)
+   :instance (pictl-session-instance session)
+   :events (copy-sequence (pictl-session-events session))))
+
+(cl-defmethod seq-into-sequence ((session pictl-session))
+  "Return the events of SESSION as a list."
+  (pictl-session-events session))
+
+(cl-defmethod seq-into ((session pictl-session) type)
+  "Return the events of SESSION as a sequence of TYPE."
+  (seq-into (pictl-session-events session) type))
+
+(defconst pictl-event--fields '(kind time payload)
+  "The fields that a `pictl-event' answers as a map, in order.")
+
+(cl-defmethod mapp ((_event pictl-event))
+  "Return non-nil, because an event answers the other map generics."
+  t)
+
+(cl-defmethod map-do (function (event pictl-event))
+  "Call FUNCTION with each field of EVENT and return nil."
+  (funcall function 'kind (pictl-event-kind event))
+  (funcall function 'time (pictl-event-time event))
+  (funcall function 'payload (pictl-event-payload event))
+  nil)
+
+(cl-defmethod map-elt ((event pictl-event) key &optional default _testfn)
+  "Return the value that EVENT gives for KEY, or DEFAULT when it has none."
+  (pcase key
+    ('kind (pictl-event-kind event))
+    ('time (pictl-event-time event))
+    ('payload (pictl-event-payload event))
+    (_ default)))
+
+(cl-defmethod map-copy ((event pictl-event))
+  "Return a copy of EVENT."
+  (pictl--make-event :kind (pictl-event-kind event)
+                     :time (pictl-event-time event)
+                     :payload (pictl-event-payload event)))
+
+(cl-defmethod map-contains-key ((_event pictl-event) key &optional _testfn)
+  "Return non-nil when EVENT has the field KEY."
+  (and (memq key pictl-event--fields) t))
+
 ;;;###autoload
 (defun pictl-start (socket)
   "Start a Pi session that listens on SOCKET and return its instance.
@@ -149,44 +264,57 @@ SOCKET is an abstract socket name, with an optional leading `@', or a
 filesystem path when it starts with `/'.  `pictl-start-function' starts
 Pi, with PICTL_SOCKET bound to SOCKET.  The call returns when that
 function does; the socket is opened by the first request.
-Signal `user-error' when an instance already owns SOCKET, or when
-`pictl-start-function' is unset.
+Signal `user-error' when a live instance already owns SOCKET, or when
+`pictl-start-function' is unset.  A session whose transport died is
+still registered, and starting its socket again revives it: the log of
+the old connection stays, and the new instance appends to it.
 A request issued before Pi listens fails with a connection error; the
 instance stays registered, so the command can simply be repeated."
   (interactive (list (read-string "Pi socket: ")))
-  (let ((socket (pictl--normalize-socket socket)))
-    (when (seq-find (lambda (instance)
-                      (equal (pictl-instance-socket instance) socket))
-                    pictl--instances)
+  (let* ((socket (pictl--normalize-socket socket))
+         (session (pictl--session-for-socket socket)))
+    (when (and session (pictl-session-instance session))
       (user-error "Pictl: %s is already started" socket))
     (unless (functionp pictl-start-function)
       (user-error "Pictl: set `pictl-start-function' to a launcher for Pi"))
+    (unless session
+      (setq session (pictl--make-session :socket socket))
+      (push session pictl--sessions))
     (let* ((started (with-environment-variables (("PICTL_SOCKET" socket))
                       (funcall pictl-start-function)))
            (instance (pictl--make-instance
                       :socket socket
+                      :session session
                       :start-process (and (processp started) started))))
+      (setf (pictl-session-instance session) instance)
       (push instance pictl--instances)
       instance)))
 
 ;;;###autoload
 (defun pictl-stop (instance)
   "Stop INSTANCE: close its socket and kill the process that started Pi.
-The instance leaves `pictl-instances'.  A launcher that returned nothing,
-such as a terminal emulator, keeps running; close it yourself."
+The instance leaves `pictl-instances', and its session leaves
+`pictl-sessions' with its log.  A launcher that returned nothing, such
+as a terminal emulator, keeps running; close it yourself."
   (interactive (list (pictl--read-instance)))
   (unless (pictl-instance-p instance)
     (user-error "Pictl: no instance given"))
   (let ((process (pictl-instance-process instance))
-        (start (pictl-instance-start-process instance)))
+        (start (pictl-instance-start-process instance))
+        (session (pictl-instance-session instance)))
     (setq pictl--instances (delq instance pictl--instances))
+    (when session
+      (when (eq (pictl-session-instance session) instance)
+        (setf (pictl-session-instance session) nil))
+      (setq pictl--sessions (delq session pictl--sessions)))
     (when (process-live-p process)
       (delete-process process))
     (pictl--save-stderr instance)
     (setf (pictl-instance-process instance) nil
           (pictl-instance-connected instance) nil
           (pictl-instance-pending instance) nil
-          (pictl-instance-buffer instance) "")
+          (pictl-instance-buffer instance) ""
+          (pictl-instance-session instance) nil)
     (when (process-live-p start)
       (delete-process start))
     (setf (pictl-instance-start-process instance) nil)
@@ -196,6 +324,18 @@ such as a terminal emulator, keeps running; close it yourself."
   "Return the Pi sessions this Emacs started, newest first.
 Each element is a `pictl-instance'.  The list is a copy."
   (copy-sequence pictl--instances))
+
+(defun pictl-sessions ()
+  "Return the sessions this Emacs started, newest first.
+Each element is a `pictl-session', which is a sequence over the events it
+received.  The list is a copy."
+  (copy-sequence pictl--sessions))
+
+(defun pictl--session-for-socket (socket)
+  "Return the registered session that owns SOCKET, or nil."
+  (seq-find (lambda (session)
+              (equal (pictl-session-socket session) socket))
+            pictl--sessions))
 
 (defun pictl-request (instance op &optional fields)
   "Send INSTANCE the request OP with FIELDS and return the response alist.
@@ -469,9 +609,12 @@ Return nil so `run-hook-wrapped' calls the remaining hooks."
   nil)
 
 (defun pictl--run-event (instance event)
-  "Run the event hooks for INSTANCE with EVENT.
-EVENT names INSTANCE under `pictl-instance' and its transport under
-`pictl-process'.  One failing hook does not stop the others."
+  "Log INSTANCE's EVENT and run the event hooks.
+The event joins the log of the instance's session before the hooks run,
+so a hook that prints the table already finds it.  INSTANCE is named
+under `pictl-instance' and its transport under `pictl-process'.  One
+failing hook does not stop the others."
+  (pictl--log-event instance event)
   (let ((event (cons (cons 'pictl-instance instance)
                      (cons (cons 'pictl-process
                                  (pictl-instance-process instance))
@@ -479,6 +622,23 @@ EVENT names INSTANCE under `pictl-instance' and its transport under
     (run-hook-wrapped 'pictl-event-functions
                       #'pictl--run-event-hook
                       event)))
+
+(defun pictl--log-event (instance event)
+  "Log INSTANCE's EVENT as the newest of its session's events.
+The log keeps newest first and drops the oldest events past
+`pictl-event-limit'.  An instance without a session logs nothing: a
+transport that `pictl-start' did not build has no log to belong to."
+  (when-let* ((session (pictl-instance-session instance)))
+    (push (pictl--make-event
+           :kind (alist-get 'event event)
+           :time (float-time)
+           :payload event)
+          (pictl-session-events session))
+    (when (and pictl-event-limit
+               (> (length (pictl-session-events session)) pictl-event-limit))
+      (setf (pictl-session-events session)
+            (seq-take (pictl-session-events session) pictl-event-limit)))
+    t))
 
 (defun pictl--sentinel (process _event)
   "Release what PROCESS owns once the transport has stopped.
@@ -489,13 +649,16 @@ a protocol line is a failed connect attempt: the instance stays
 registered and its launcher keeps running, so the next request can try
 again.  An established transport reaps the instance, because nothing
 reconnects over a dead socket, and kills the launcher that still lives.
+The session stays registered without an instance, so its log survives and
+`pictl-start' on the same socket revives it.
 A stale process never changes the current transport's state.
 `delete-process' runs this sentinel too."
   (unless (process-live-p process)
     (when-let* ((instance (pictl--instance-for-process process)))
       (when (eq (pictl-instance-process instance) process)
         (let ((start (pictl-instance-start-process instance))
-              (connected (pictl-instance-connected instance)))
+              (connected (pictl-instance-connected instance))
+              (session (pictl-instance-session instance)))
           (pictl--save-stderr instance)
           (setf (pictl-instance-process instance) nil
                 (pictl-instance-connected instance) nil
@@ -505,6 +668,9 @@ A stale process never changes the current transport's state.
             (when (process-live-p start)
               (delete-process start))
             (setf (pictl-instance-start-process instance) nil)
+            (when (and session
+                       (eq (pictl-session-instance session) instance))
+              (setf (pictl-session-instance session) nil))
             (setq pictl--instances
                   (delq instance pictl--instances))))))))
 
