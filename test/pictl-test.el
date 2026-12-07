@@ -20,9 +20,9 @@
 
 ;; ERT tests for the transport-independent helpers: socket resolution,
 ;; request encoding, response and event dispatch, instance state, the
-;; session and event structures, and the start and stop lifecycle.  A pipe
-;; process stands in for a transport, so no Pi, socat or network is
-;; involved.
+;; session and event structures, session files, and the start and stop
+;; lifecycle.  A pipe process stands in for a transport, and session
+;; files are temporary files, so no Pi, socat or network is involved.
 
 ;;; Code:
 
@@ -644,21 +644,23 @@ instance alone."
 ;;; Sessions and events
 
 (defun pictl-test-make-session (&rest kinds)
-  "Return a session holding the events named by KINDS, newest first."
+  "Return a session holding the events named by KINDS, oldest first."
   (let ((session (pictl--make-session :socket "test")))
     (dolist (kind kinds)
-      (push (pictl--make-event :kind kind
-                               :time 1.0
-                               :payload (list (cons 'event kind)))
-            (pictl-session-events session)))
+      (setf (pictl-session-events session)
+            (nconc (pictl-session-events session)
+                   (list (pictl--make-event
+                          :kind kind
+                          :time 1.0
+                          :payload (list (cons 'event kind)))))))
     session))
 
 (ert-deftest pictl-test-session-is-a-sequence ()
   (let ((session (pictl-test-make-session "snapshot" "dialog.open")))
     (should (seqp session))
     (should (= 2 (seq-length session)))
-    (should (equal "dialog.open" (pictl-event-kind (seq-elt session 0))))
-    (should (equal '("dialog.open" "snapshot")
+    (should (equal "snapshot" (pictl-event-kind (seq-elt session 0))))
+    (should (equal '("snapshot" "dialog.open")
                    (seq-map #'pictl-event-kind session)))
     (should (equal '("snapshot")
                    (seq-map #'pictl-event-kind
@@ -668,7 +670,7 @@ instance alone."
                                         session))))
     (should (seq-empty-p (pictl-test-make-session)))
     (should-not (eq session (seq-copy session)))
-    (should (equal '("snapshot")
+    (should (equal '("dialog.open")
                    (seq-map #'pictl-event-kind (seq-subseq session 1))))
     (should (equal 2 (length (seq-into session 'list))))))
 
@@ -705,7 +707,7 @@ instance alone."
       (setf (pictl-instance-session instance) session)
       (dolist (kind '("one" "two" "three"))
         (pictl--run-event instance (list (cons 'event kind))))
-      (should (equal '("three" "two")
+      (should (equal '("two" "three")
                      (seq-map #'pictl-event-kind session))))))
 
 (ert-deftest pictl-test-event-log-keeps-everything-without-a-limit ()
@@ -750,6 +752,154 @@ instance alone."
     (pictl-stop instance)
     (should-not (pictl-sessions))
     (should-not (pictl-instance-session instance))))
+
+(defconst pictl-test-jsonl
+  (concat
+   "{\"type\":\"session\",\"version\":3,\"id\":\"01a2\","
+   "\"timestamp\":\"2026-11-28T14:15:53.297Z\","
+   "\"cwd\":\"/home/user/p\"}\n"
+   "{\"type\":\"model_change\",\"id\":\"m1\",\"parentId\":null,"
+   "\"timestamp\":\"2026-11-28T14:15:54.618Z\",\"provider\":\"provider\","
+   "\"modelId\":\"model\"}\n"
+   "{\"type\":\"thinking_level_change\",\"id\":\"m2\",\"parentId\":\"m1\","
+   "\"timestamp\":\"2026-11-28T14:15:54.619Z\",\"thinkingLevel\":\"high\"}\n"
+   "{\"type\":\"message\",\"id\":\"m3\",\"parentId\":\"m2\","
+   "\"timestamp\":\"2026-11-28T14:15:55.000Z\",\"message\":{\"role\":\"user\","
+   "\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}\n"
+   "{\"type\":\"message\",\"id\":\"m4\",\"parentId\":\"m3\","
+   "\"timestamp\":\"2026-11-28T14:15:56.000Z\",\"message\":{\"role\":\"assistant\","
+   "\"content\":[{\"type\":\"text\",\"text\":\"hello\"},"
+   "{\"type\":\"thinking\",\"thinking\":\"hmm\"},"
+   "{\"type\":\"toolCall\",\"name\":\"bash\"},{\"type\":\"text\",\"text\":\"bye\"}]}}\n")
+  "A session file of the shape Pi writes, one entry per line.")
+
+(defun pictl-test-jsonl-file (contents)
+  "Write CONTENTS to a temporary session file and return its name.
+The caller deletes the file."
+  (let ((file (make-temp-file "pictl-test" nil ".jsonl")))
+    (with-temp-file file
+      (insert contents))
+    file))
+
+(ert-deftest pictl-test-read-session-file ()
+  (let ((pictl--sessions nil)
+        (file (pictl-test-jsonl-file pictl-test-jsonl)))
+    (unwind-protect
+        (let ((session (pictl-session-read file)))
+          (should (pictl-session-file-p session))
+          (should-not (pictl-session-instance session))
+          (should (equal (file-truename file) (pictl-session-key session)))
+          (should-not (pictl-sessions))
+          (should (equal '("session" "model_change" "thinking_level_change"
+                           "message" "message")
+                         (seq-map #'pictl-event-kind session)))
+          (should (= 5 (seq-length session)))
+          (should (= 1795875353.0 (pictl-event-time (seq-elt session 0))))
+          (should (equal '((id . "01a2") (version . 3)
+                           (cwd . "/home/user/p")
+                           (model . "provider/model")
+                           (thinking-level . "high"))
+                         (pictl-session-info session)))
+          (let ((copy (seq-copy session)))
+            (should (equal (pictl-session-file copy) file))
+            (should (equal (pictl-session-info copy)
+                           (pictl-session-info session)))))
+      (delete-file file))))
+
+(ert-deftest pictl-test-read-session-file-ignores-the-event-limit ()
+  (let ((pictl-event-limit 2)
+        (file (pictl-test-jsonl-file pictl-test-jsonl)))
+    (unwind-protect
+        (should (= 5 (seq-length (pictl-session-read file))))
+      (delete-file file))))
+
+(ert-deftest pictl-test-read-session-file-rejects-a-bad-line ()
+  (let ((file (pictl-test-jsonl-file
+               (concat "{\"type\":\"session\"}\n" "{not json\n"))))
+    (unwind-protect
+        (let ((err (should-error (pictl-session-read file)
+                                 :type 'pictl-error)))
+          (should (string-match-p ":2:" (error-message-string err))))
+      (delete-file file))))
+
+(ert-deftest pictl-test-read-session-file-rejects-a-bad-timestamp ()
+  (let ((file (pictl-test-jsonl-file
+               (concat "{\"type\":\"session\"}\n"
+                       "{\"type\":\"custom\",\"timestamp\":\"soon\"}\n"))))
+    (unwind-protect
+        (let ((err (should-error (pictl-session-read file)
+                                 :type 'pictl-error)))
+          (should (string-match-p ":2:" (error-message-string err))))
+      (delete-file file))))
+
+(ert-deftest pictl-test-read-session-file-rejects-a-missing-file ()
+  (should-error (pictl-session-read "/nonexistent/pictl.jsonl")
+                :type 'user-error))
+
+(ert-deftest pictl-test-message-role-and-text ()
+  (let ((file (pictl-test-jsonl-file pictl-test-jsonl)))
+    (unwind-protect
+        (let* ((session (pictl-session-read file))
+               (messages (pictl-session-messages session)))
+          (should (= 2 (length messages)))
+          (should (equal '("user" "assistant")
+                         (seq-map #'pictl-message-role messages)))
+          (should (equal '("hi" "hello\nbye")
+                         (seq-map #'pictl-message-text messages)))
+          (should (equal "hi" (pictl-message-text (seq-elt messages 0))))
+          (should (equal "" (pictl-message-text
+                              '((role . "system") (content . "")))))
+          (should (equal "plain" (pictl-message-text
+                                   '((role . "system") (content . "plain")))))
+      (delete-file file)))))
+
+(ert-deftest pictl-test-read-session-file-rejects-a-directory ()
+  (should-error (pictl-session-read temporary-file-directory)
+                :type 'user-error))
+
+(ert-deftest pictl-test-read-session-file-skips-blank-lines ()
+  (let ((file (pictl-test-jsonl-file
+               (concat "{\"type\":\"session\"}\n"
+                       "\n"
+                       "{\"type\":\"custom\",\"id\":\"c1\"}"))))
+    (unwind-protect
+        (should (equal '("session" "custom")
+                       (seq-map #'pictl-event-kind
+                                (pictl-session-read file))))
+      (delete-file file))))
+
+(ert-deftest pictl-test-read-session-file-numbers-past-blank-lines ()
+  (let ((file (pictl-test-jsonl-file
+               (concat "{\"type\":\"session\"}\n" "\n" "{not json\n"))))
+    (unwind-protect
+        (let ((err (should-error (pictl-session-read file)
+                                 :type 'pictl-error)))
+          (should (string-match-p ":3:" (error-message-string err))))
+      (delete-file file))))
+
+(ert-deftest pictl-test-read-session-file-keeps-the-name ()
+  (let ((file (pictl-test-jsonl-file
+               (concat "{\"type\":\"session\",\"id\":\"01a2\"}\n"
+                       "{\"type\":\"session_info\",\"name\":\"first\"}\n"
+                       "{\"type\":\"session_info\",\"name\":\"second\"}\n"))))
+    (unwind-protect
+        (should (equal "second" (alist-get 'name (pictl-session-info
+                                                   (pictl-session-read file)))))
+      (delete-file file))))
+
+(ert-deftest pictl-test-bash-execution-has-text ()
+  (let ((message '((type . "message")
+                   (message (role . "bashExecution")
+                            (command . "ls")
+                            (output . "a\nb\n")
+                            (exitCode . 0)))))
+    (should (equal "bashExecution" (pictl-message-role message)))
+    (should (equal "ls\na\nb\n" (pictl-message-text message)))))
+
+(ert-deftest pictl-test-session-key-names-a-socket ()
+  (should (equal "main" (pictl-session-key
+                          (pictl--make-session :socket "main"))))
+  (should-not (pictl-session-file-p (pictl--make-session :socket "main"))))
 
 (provide 'pictl-test)
 ;;; pictl-test.el ends here

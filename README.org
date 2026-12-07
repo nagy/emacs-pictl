@@ -196,7 +196,7 @@ The important events are =dialog.open= and =dialog.close=.
 Each alist also carries =pictl-instance=, the session that sent it, and =pictl-process=, that session's socket connection.
 
 Every event also joins the log of the session that received it, so a hook is not the only way to see one.
-=pictl-sessions= lists the sessions, and a session is a sequence over its events, newest first:
+=pictl-sessions= lists the sessions, and a session is a sequence over its events, oldest first:
 
 #+begin_src emacs-lisp
 (let* ((pi (pictl-start "main"))
@@ -213,6 +213,7 @@ An event names its kind, the time it arrived, and the payload that Pi sent, and 
 
 =pictl-event-limit= caps the log at 1000 events by default and drops the oldest ones past it.
 Set it to nil to keep everything.
+A session read from a file is not capped; a file is already as long as it is.
 
 The hook runs inside the process filter, so keep it quick.
 Use =run-at-time= for work that can block.
@@ -232,6 +233,48 @@ An event from one of several instances names its sender:
 
 (add-hook 'pictl-event-functions #'my-pictl-event)
 #+end_src
+
+* Session files
+
+Pi writes every session to a =jsonl= file under =~/.pi/agent/sessions/=, one file per session.
+=pictl-session-read= parses one of those files into the same =pictl-session= that a live socket fills, so a table or a filter works over both:
+
+#+begin_src emacs-lisp
+(pictl-session-read session-file)
+#+end_src
+
+One line becomes one event, oldest first, and its kind is the line's own =type=: =session=, =message=, =model_change=, =thinking_level_change=, =context_edit= or =custom=.
+The time is the line's =timestamp=, to the second.
+A file session has no instance and is not in =pictl-sessions=: it is a record, not a connection.
+=pictl-session-key= names it by the truename of its file, and =pictl-session-file-p= tells the two kinds apart.
+
+=pictl-session-info= returns what the header lines said about the session:
+
+#+begin_src emacs-lisp
+(pictl-session-info session)
+;; => ((id . "<session-id>") (version . 3) (cwd . "/path/to/project")
+;;     (name . "<session-name>") (model . "<provider>/<model>")
+;;     (thinking-level . "<level>"))
+#+end_src
+
+=name= is there when the session was renamed, and the last rename wins.
+
+=pictl-session-messages= picks the messages, and their text is one call away, because the content of a message is a list of parts:
+
+#+begin_src emacs-lisp
+(seq-map (lambda (message)
+           (list (pictl-message-role message)
+                 (pictl-message-text message)))
+         (pictl-session-messages session))
+#+end_src
+
+=pictl-message-text= joins the text parts with newlines and skips =thinking= and =toolCall= parts.
+A bash execution has no content parts, so it gives its command and its output instead.
+=pictl-message-role= returns the role string Pi wrote, such as =user= or =assistant=.
+The parsed entries keep =id= and =parentId=, so anything that needs the tree of the conversation can walk them.
+
+Reading is strict: a line that is not a JSON object signals =pictl-error= with its line number, and a path that is not a readable regular file signals =user-error=.
+A Pi that was killed mid-write leaves a truncated last line, which has to be removed before the file reads.
 
 * Library and protocol
 

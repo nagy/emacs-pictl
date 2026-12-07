@@ -13,11 +13,12 @@ License: AGPL-3.0-or-later.
 
 ## Layout
 
-- `pictl.el` — transport, JSON protocol, lifecycle, sessions and their event log, commands, and the
-  event hook.
+- `pictl.el` — transport, JSON protocol, lifecycle, sessions and their event log, reading a
+  session file, commands, and the event hook.
 - `test/pictl-test.el` — ERT suite for socket resolution, request encoding, response dispatch,
-  event hooks, instance and session state, the sequence and map methods, and the start and stop
-  lifecycle. A pipe process stands in for a transport.
+  event hooks, instance and session state, the sequence and map methods, session files, and the
+  start and stop lifecycle. A pipe process stands in for a transport, and a temporary `.jsonl`
+  file stands in for Pi's log.
 - `flake.nix` — `nagy.emacs` config of `github:nagy/common`, which supplies `melpaBuild`, the ERT
   run, the lint gate and the dev shell; plus `checks.default`. It states nothing about the package itself: version, description,
   licence, homepage and maintainers come from the header of `pictl.el`, the socat pin is the
@@ -109,6 +110,19 @@ Only `pictl-start` adds to `pictl--sessions`; `pictl-stop` removes from it.
 An event is what the socket delivered, parsed, with the arrival time and the kind that Pi put in its
 `event` field; it is logged before the hooks run, so a hook that prints a table finds the event
 that woke it.
+The log is chronological, oldest first, for both a socket and a file, so `seq-elt` counts from the
+top and the table prints in reading order.
+A session carries either a socket or a file, never both: `pictl-session-read` parses one `.jsonl`
+file Pi wrote into the same struct, one event per line, with the line's `type` as the kind and its
+`timestamp` as the time.
+A file session has no instance and never enters `pictl--sessions`, which stays the list of sessions
+this Emacs started; `pictl-session-key` returns the socket or the truename.
+Reading a file is strict: a line that is not a JSON object with a `type` signals `pictl-error` with
+its line number, and the missing file is a `user-error`.
+`pictl-event-limit` bounds the live log only; a file is already bounded by its size.
+`pictl-session-info` collects the header lines, `pictl-session-messages` picks the message entries,
+and `pictl-message-role` and `pictl-message-text` read one entry without the caller walking the
+content parts.
 Both structures answer Emacs generic protocols rather than printing themselves: a session is a
 `seqp` over its events and an event is a `mapp` over its fields, so a table mode consumes them
 without an adapter layer.
@@ -127,6 +141,9 @@ through `map-do`.
   connection.
 - Keep one session per socket value: `pictl-start` refuses a socket that a live instance already
   owns, and revives a session whose instance went away.
+- Keep the event log chronological, oldest first, and never register a session that
+  `pictl-session-read` returned: `pictl--sessions` names the sessions this Emacs started, and
+  `pictl-stop` removes from it. A file session has no instance.
 - Keep per-instance state in the struct, never in process properties. The only property on a
   process is `pictl--instance`, the back-pointer to the struct. Release buffers and other
   non-collectable resources in `pictl--sentinel`, which also runs on `delete-process`. The
@@ -158,7 +175,8 @@ through `map-do`.
   `URL:`, `Version:` and `Maintainer:` are where `meta` comes from, and a missing `Version:` or an
   address that nixpkgs does not know stops the build.
 - Tests stay transport-independent: no Pi process, no socat, no network. A pipe process stands in
-  for a transport, and a launcher is a `cl-letf' of `pictl-start-function`.
+  for a transport, a launcher is a `cl-letf' of `pictl-start-function`, and a session file is a
+  temporary `.jsonl` file.
 - Do not require Magit, Projectile, or any third-party Elisp. The package uses Emacs built-ins and
   socat only.
 
@@ -181,7 +199,17 @@ through `map-do`.
 
 - Add a table mode over a session, built on `nagy/emacs-list-mode`: a session is a `seqp` and an
   event is a `mapp`, so the mode should need no adapter struct.  One buffer per session, with a
-  bookmark that names the socket and the row.
+  bookmark that names the socket or the file, and the row.  A file session is the same struct, so
+  the mode covers a recorded conversation and a live one without a branch.
+- Add `pictl-session-directory` and `pictl-session-files`, which encode a working directory to
+  Pi's session directory name and list its files.  `pictl-session-read` takes one path today, and a
+  file picker is what would need the list.  Keep it off `subagent-artifacts/`: a subagent
+  transcript is a different format, with `recordType` and no `type`.
+- Resolve the tree of a session file: `parentId` makes the log a tree and `context_edit` replaces
+  the content of an earlier entry, so the log is the history, not what the model saw.  A
+  `pictl-session-thread` would walk from the leaf to the root and apply the edits.
+- Link a live session to its file, once a `snapshot` event carries the session id, so the log of a
+  running Pi can be read back from disk.
 - Add a dialog UI on `dialog.open` (minibuffer or `tabulated-list`).
 - Add a friendly rpiv `answers` command; `pictl-answer-dialog` currently takes a raw JSON value for
   custom dialogs.

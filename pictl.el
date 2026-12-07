@@ -165,8 +165,10 @@ the sentinel saved from that buffer before killing it."
                            (:copier nil))
   "One event that a Pi session received.
 KIND is the `event' string of the protocol, such as `snapshot' or
-`dialog.open'.  TIME is `float-time' when the line arrived.  PAYLOAD is
-the parsed alist as Pi sent it.
+`dialog.open', or the `type' of a line read from a session file, such as
+`message'.  TIME is `float-time' when the line arrived, or the line's
+`timestamp' for a file, which is accurate to the second.  PAYLOAD is the
+parsed alist as Pi sent it.
 
 An event is a map over those three fields, so `map-elt' reads one field
 by name and `map-keys' names them all."
@@ -177,24 +179,32 @@ by name and `map-keys' names them all."
 (cl-defstruct (pictl-session (:constructor pictl--make-session)
                              (:copier nil))
   "One Pi session, which outlives the transports that reach Pi.
-SOCKET is the normalized abstract name or filesystem path, and it is the
-identity of the session: two sessions never share one.  INSTANCE is the
+SOCKET is the normalized abstract name or filesystem path of a live
+session, and it is the identity of that session: two live sessions never
+share one.  FILE is the `.jsonl' log that `pictl-session-read' parsed,
+and a session has a socket or a file, never both.  INSTANCE is the
 `pictl-instance' of the current connection, or nil while the first
-request has not opened one and after the transport died.  EVENTS is the
-log, newest first, capped by `pictl-event-limit'.
+request has not opened one, after the transport died, and always for a
+session read from a file.  EVENTS is the log, oldest first, capped by
+`pictl-event-limit' for a live session and never capped for a file.
+INFO is the alist of header fields a file carried: `id', `version',
+`cwd', the last `name', the last `model' and the last `thinking-level'.
+It is nil for a live session.
 
 A session is a sequence over its events, so `seq-do' walks the log and
 `seq-filter' picks from it."
   socket
+  file
   instance
-  events)
+  events
+  info)
 
 (cl-defmethod seqp ((_session pictl-session))
   "Return non-nil, because a session answers the other seq generics."
   t)
 
 (cl-defmethod seq-elt ((session pictl-session) n)
-  "Return the event of SESSION at N, counting the newest first."
+  "Return the event of SESSION at N, counting the oldest first."
   (nth n (pictl-session-events session)))
 
 (cl-defmethod seq-length ((session pictl-session))
@@ -214,8 +224,10 @@ A session is a sequence over its events, so `seq-do' walks the log and
   "Return a copy of SESSION whose log is a copy as well."
   (pictl--make-session
    :socket (pictl-session-socket session)
+   :file (pictl-session-file session)
    :instance (pictl-session-instance session)
-   :events (copy-sequence (pictl-session-events session))))
+   :events (copy-sequence (pictl-session-events session))
+   :info (copy-tree (pictl-session-info session))))
 
 (cl-defmethod seq-into-sequence ((session pictl-session))
   "Return the events of SESSION as a list."
@@ -256,6 +268,159 @@ A session is a sequence over its events, so `seq-do' walks the log and
 (cl-defmethod map-contains-key ((_event pictl-event) key &optional _testfn)
   "Return non-nil when EVENT has the field KEY."
   (and (memq key pictl-event--fields) t))
+
+;;; Session files
+
+(defun pictl-session-read (file)
+  "Return the Pi session logged in FILE as a `pictl-session'.
+FILE names one `.jsonl' file that Pi wrote.  The session is read, not
+connected: it has no instance and is not in `pictl-sessions'.  Its log
+holds one `pictl-event' per line, oldest first, whose kind is the line's
+`type', such as `session', `message' or `model_change'.
+Signal `user-error' when FILE cannot be read, and `pictl-error' when a
+line is not a JSON object, naming the line number."
+  (let ((path (expand-file-name file)))
+    (unless (and (file-regular-p path)
+                 (file-readable-p path))
+      (user-error "Pictl: cannot read %s" path))
+    (let ((session (pictl--make-session :file path))
+          (events nil)
+          (info nil)
+          (number 0))
+      (with-temp-buffer
+        (insert-file-contents path)
+        (goto-char (point-min))
+        (while (< (point) (point-max))
+          (let ((line (buffer-substring (line-beginning-position)
+                                        (line-end-position))))
+            (setq number (1+ number))
+            (forward-line 1)
+            (unless (string-blank-p line)
+              (condition-case err
+                  (let ((entry (pictl--parse-entry path number line)))
+                    (push (pictl--make-event
+                           :kind (alist-get 'type entry)
+                           :time (pictl--entry-time entry)
+                           :payload entry)
+                          events)
+                    (setq info (pictl--merge-info info entry)))
+                (pictl-error
+                 (signal (car err) (cdr err)))
+                (error
+                 (signal 'pictl-error
+                         (list (format "Pictl: %s:%d: %s" path number
+                                       (error-message-string err)))))))))
+       (setf (pictl-session-events session) (nreverse events)
+             (pictl-session-info session) (nreverse info))
+       session))))
+
+(defun pictl--parse-entry (path number line)
+  "Return the Pi session entry of PATH at line NUMBER.
+LINE is the text of that line.  Signal `pictl-error' when it is not a
+JSON object with a `type'."
+  (let ((entry (condition-case err
+                   (json-parse-string line
+                                      :object-type 'alist
+                                      :array-type 'list
+                                      :null-object nil
+                                      :false-object :json-false)
+                 (json-error
+                  (signal 'pictl-error
+                          (list (format "Pictl: %s:%d: %s" path number
+                                        (error-message-string err))))))))
+    (unless (and (consp entry)
+                 (symbolp (car-safe (car entry)))
+                 (stringp (alist-get 'type entry)))
+      (signal 'pictl-error
+              (list (format "Pictl: %s:%d: not a session entry"
+                            path number))))
+    entry))
+
+(defun pictl--entry-time (entry)
+  "Return the `timestamp' of ENTRY as `float-time', or nil.
+The timestamp has millisecond precision and `date-to-time' drops the
+fraction, which the log order does not depend on."
+  (when-let* ((timestamp (alist-get 'timestamp entry)))
+    (float-time (date-to-time timestamp))))
+
+(defun pictl--merge-info (info entry)
+  "Return INFO with what ENTRY says about the session header added.
+The `session' line names the session, the last `model_change' wins, and
+so does the last `thinking_level_change'.  The caller keeps the returned
+alist, because a first header on a nil value builds a new one."
+  (pcase (alist-get 'type entry)
+    ("session"
+     (setf (alist-get 'id info) (alist-get 'id entry)
+           (alist-get 'version info) (alist-get 'version entry)
+           (alist-get 'cwd info) (alist-get 'cwd entry)))
+    ("session_info"
+     (setf (alist-get 'name info) (alist-get 'name entry)))
+    ("model_change"
+     (setf (alist-get 'model info)
+           (format "%s/%s" (alist-get 'provider entry)
+                   (alist-get 'modelId entry))))
+    ("thinking_level_change"
+     (setf (alist-get 'thinking-level info) (alist-get 'thinkingLevel entry))))
+  info)
+
+(defun pictl-session-file-p (session)
+  "Return non-nil when SESSION was read from a file rather than a socket."
+  (and (pictl-session-file session) t))
+
+(defun pictl-session-key (session)
+  "Return the value that identifies SESSION.
+That is its socket, or the truename of the file it was read from, so two
+spellings of one log name one session."
+  (if-let* ((file (pictl-session-file session)))
+      (file-truename file)
+    (pictl-session-socket session)))
+
+(defun pictl-session-messages (session)
+  "Return the messages of SESSION, oldest first.
+Each element is the `message' entry that Pi wrote, which keeps the `id'
+and `parentId' of the line; `pictl-message-role' and `pictl-message-text'
+read one."
+  (seq-keep (lambda (event)
+              (when (equal "message" (pictl-event-kind event))
+                (pictl-event-payload event)))
+            session))
+
+(defun pictl--message-body (message)
+  "Return the `message' alist of MESSAGE.
+MESSAGE is a `message' entry from a session log, or the message alist
+inside one, and both are accepted so that either can be passed on."
+  (or (alist-get 'message message) message))
+
+(defun pictl-message-role (message)
+  "Return the role of MESSAGE as the string Pi wrote.
+That is \"user\", \"assistant\", \"toolResult\", \"system\" or
+\"bashExecution\".  It stays a string, because a role from a file must not
+intern a symbol for every spelling it happens to contain."
+  (alist-get 'role (pictl--message-body message)))
+
+(defun pictl-message-text (message)
+  "Return the text of MESSAGE.
+Its text parts are joined with newlines, and a `thinking' part and a
+`toolCall' part carry no text and are skipped.  Content that is a plain
+string is returned as it is, and a bash execution, which has no content,
+gives its command and its output.  MESSAGE is a `message' entry from a
+session log, or the message alist inside one."
+  (let* ((body (pictl--message-body message))
+         (content (alist-get 'content body)))
+    (cond
+     ((stringp content) content)
+     ((consp content)
+      (string-join
+       (seq-keep (lambda (part)
+                   (when (equal "text" (alist-get 'type part))
+                     (alist-get 'text part)))
+                 content)
+       "\n"))
+     ((equal "bashExecution" (alist-get 'role body))
+      (string-join (seq-keep #'identity (list (alist-get 'command body)
+                                              (alist-get 'output body)))
+                   "\n"))
+     (t ""))))
 
 ;;;###autoload
 (defun pictl-start (socket)
@@ -328,7 +493,8 @@ Each element is a `pictl-instance'.  The list is a copy."
 (defun pictl-sessions ()
   "Return the sessions this Emacs started, newest first.
 Each element is a `pictl-session', which is a sequence over the events it
-received.  The list is a copy."
+received.  A session read from a file is not in this list; see
+`pictl-session-read'.  The list is a copy."
   (copy-sequence pictl--sessions))
 
 (defun pictl--session-for-socket (socket)
@@ -625,19 +791,20 @@ failing hook does not stop the others."
 
 (defun pictl--log-event (instance event)
   "Log INSTANCE's EVENT as the newest of its session's events.
-The log keeps newest first and drops the oldest events past
+The log keeps oldest first and drops the oldest events past
 `pictl-event-limit'.  An instance without a session logs nothing: a
 transport that `pictl-start' did not build has no log to belong to."
   (when-let* ((session (pictl-instance-session instance)))
-    (push (pictl--make-event
-           :kind (alist-get 'event event)
-           :time (float-time)
-           :payload event)
-          (pictl-session-events session))
+    (setf (pictl-session-events session)
+          (nconc (pictl-session-events session)
+                 (list (pictl--make-event
+                        :kind (alist-get 'event event)
+                        :time (float-time)
+                        :payload event))))
     (when (and pictl-event-limit
                (> (length (pictl-session-events session)) pictl-event-limit))
       (setf (pictl-session-events session)
-            (seq-take (pictl-session-events session) pictl-event-limit)))
+            (last (pictl-session-events session) pictl-event-limit)))
     t))
 
 (defun pictl--sentinel (process _event)
