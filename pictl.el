@@ -20,7 +20,7 @@
 ;; Maintainer: Daniel Nagy <danielnagy@posteo.de>
 ;; Version: 0.1.0
 ;; Keywords: tools, processes
-;; Package-Requires: ((emacs "31.1"))
+;; Package-Requires: ((emacs "31.1") (list-mode "0.1.0"))
 ;; URL: https://github.com/nagy/emacs-pictl
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -60,11 +60,20 @@
 ;; `pictl-instance' key and its transport under `pictl-process'.  A user
 ;; interface can build on that hook; the commands here cover the common
 ;; operations.
+;;
+;; `pictl-list-events' prints the events of a running session as a table in
+;; `pictl-session-mode', and `pictl-list-session-file' does the same for a
+;; `.jsonl' log that Pi wrote.  A row is one event, `RET' shows its payload,
+;; and a live table reprints by itself when Pi sends an event.  The table is
+;; a `list-mode' table, so it keeps its point across a reprint, sorts by a
+;; column, and a bookmark names the socket or the file together with the row.
 
 ;;; Code:
 
+(require 'bookmark)
 (require 'cl-lib)
 (require 'json)
+(require 'list-mode)
 (require 'map)
 (require 'seq)
 (require 'subr-x)
@@ -116,6 +125,13 @@ and the log is what a table over the session prints.  Past this limit the
 oldest events go.  A value of nil keeps every event, and the log of a long
 session then grows without a bound."
   :type '(choice (const :tag "Unlimited" nil) integer))
+
+(defcustom pictl-session-detail-width 120
+  "Characters of an event detail that a session table prints.
+The detail column takes the room that the other columns leave, and the
+printer never truncates the last column, so a message of many lines would
+push the time and the kind out of the window."
+  :type 'natnum)
 
 (defvar pictl--instances nil
   "Pi sessions started by this Emacs, newest first.
@@ -421,6 +437,266 @@ session log, or the message alist inside one."
                                               (alist-get 'output body)))
                    "\n"))
      (t ""))))
+
+;;; Session table
+
+(defconst pictl-session--columns
+  [("Time" 8 t)
+   ("Kind" 14 t :face font-lock-keyword-face)
+   ("Detail" 0 nil)]
+  "Columns of a session table.
+The clock time is fixed width, so sorting it as text is chronological.
+The detail column is flexible and takes the room that the other two
+leave.")
+
+(defvar-local pictl-session-mode--session nil
+  "The `pictl-session' that the current session table prints.")
+
+(defun pictl--event-time-text (event)
+  "Return the arrival time of EVENT as a clock time, or an empty string."
+  (if-let* ((time (pictl-event-time event)))
+      (format-time-string "%H:%M:%S" time)
+    ""))
+
+(defun pictl--one-line (text)
+  "Return TEXT as one line, with every run of whitespace folded to a space."
+  (string-trim (replace-regexp-in-string "[ \t\n\r\f]+" " " (or text ""))))
+
+(defun pictl--event-detail (event)
+  "Return the one-line detail of EVENT, cut to `pictl-session-detail-width'.
+A `message' names its role and its text, a dialog names itself, and every
+other kind prints its payload as one line of JSON, which the table shows
+rather than hides when it does not know the shape."
+  (let* ((payload (pictl-event-payload event))
+         (detail
+          (pcase (pictl-event-kind event)
+            ("message"
+             (let ((role (pictl-message-role payload))
+                   (text (pictl--one-line (pictl-message-text payload))))
+               (cond ((null role) text)
+                     ((string-empty-p text) role)
+                     (t (format "%s: %s" role text)))))
+            ((or "dialog.open" "dialog.close")
+             (let ((dialog (alist-get 'dialog payload)))
+               (and (consp dialog)
+                    (alist-get 'id dialog)
+                    (pictl--dialog-label dialog))))
+            (_ nil))))
+    (truncate-string-to-width
+     (or detail (and payload (pictl--one-line (json-encode payload))) "")
+     pictl-session-detail-width nil nil "…")))
+
+;; An event is a leaf row: it has no child rows and keeps no expansion
+;; state, so the state generics answer nil and the setters ignore their
+;; value.  `list-mode' asks for all of them, because a row type of a mode's
+;; own answers the whole protocol, and the table prints the events of a
+;; session as they are, with no adapter row around them.
+(cl-defmethod list-row-key ((event pictl-event))
+  "Return EVENT, which is unique in the log that it came from."
+  event)
+
+(cl-defmethod list-row-cells ((event pictl-event) _columns)
+  "Return the cells of the event row EVENT."
+  (vector (pictl--event-time-text event)
+          (or (pictl-event-kind event) "")
+          (pictl--event-detail event)))
+
+(cl-defmethod list-row-expanded ((_event pictl-event))
+  "Return nil, because an event never shows child rows."
+  nil)
+
+(cl-defmethod (setf list-row-expanded) (_value (_event pictl-event))
+  "Do nothing, because an event keeps no expansion state."
+  nil)
+
+(cl-defmethod list-row-child-rows ((_event pictl-event))
+  "Return nil, because an event has no child rows."
+  nil)
+
+(cl-defmethod (setf list-row-child-rows) (_value (_event pictl-event))
+  "Do nothing, because an event has no child rows to cache."
+  nil)
+
+(cl-defmethod list-row-expandable-p ((_event pictl-event))
+  "Return nil, because an event has no child rows."
+  nil)
+
+(defun pictl--event-show-text (event)
+  "Return the text that describes the payload of EVENT.
+A `message' gives its text, which is what the log holds beside its
+metadata, and every other kind gives the payload as pretty JSON."
+  (let ((text (and (equal "message" (pictl-event-kind event))
+                   (pictl-message-text (pictl-event-payload event)))))
+    (cond
+     ((and text (not (string-empty-p text))) text)
+     (t (with-temp-buffer
+          (insert (json-encode (pictl-event-payload event)))
+          (json-pretty-print (point-min) (point-max))
+          (buffer-string))))))
+
+(defun pictl-event-show (event)
+  "Show EVENT, with its payload, in a buffer of its own."
+  (unless (pictl-event-p event)
+    (user-error "Pictl: no event given"))
+  (with-current-buffer (get-buffer-create "*pictl-event*")
+    (let ((inhibit-read-only t))
+      (erase-buffer)
+      (insert (pictl--event-time-text event)
+              "  "
+              (or (pictl-event-kind event) "")
+              "\n\n"
+              (pictl--event-show-text event))
+      (goto-char (point-min)))
+    (special-mode)
+    (display-buffer (current-buffer))))
+
+(cl-defmethod list-row-visit ((event pictl-event))
+  "Show the payload of EVENT."
+  (pictl-event-show event))
+
+(defun pictl-session-mode--buffer-name (session)
+  "Return the name of the table buffer of SESSION."
+  (format "*pictl-session %s*" (pictl-session-key session)))
+
+(defun pictl-session-mode--refresh ()
+  "Read the session of the current table again and print it.
+A file session reads its log again, because the file may have grown past
+the last line that the table printed.  A live session prints the log
+that it already collects: the events arrive through the process filter."
+  (let ((session pictl-session-mode--session))
+    (when (pictl-session-file session)
+      (setq session (pictl-session-read (pictl-session-file session)))
+      (setq-local pictl-session-mode--session session))
+    (list-mode-set-rows session)))
+
+(defun pictl-session-mode--follow (event)
+  "Reprint the session table that EVENT belongs to, when one is shown.
+Runs from `pictl-event-functions' inside the process filter, so it does
+one table and nothing else: a session that no buffer prints costs a
+buffer lookup.  The event is already in the log when the hook runs."
+  (let ((instance (alist-get 'pictl-instance event)))
+    (when (pictl-instance-p instance)
+      (when-let* ((session (pictl-instance-session instance))
+                  (buffer (get-buffer
+                           (pictl-session-mode--buffer-name session))))
+        (with-current-buffer buffer
+          (when (and (derived-mode-p 'pictl-session-mode)
+                     (eq pictl-session-mode--session session))
+            (list-mode-set-rows session)))))))
+
+(defun pictl-session-mode--goto-event (key)
+  "Move point to the row of the event that KEY names.
+KEY is the arrival time and the kind of the event, which is what a
+bookmark record holds.  Signal `user-error' when the table does not
+print that event."
+  (goto-char (point-min))
+  (catch 'found
+    (while (not (eobp))
+      (when-let* ((event (list-mode-row-at-point)))
+        (when (equal (cons (pictl-event-time event)
+                           (pictl-event-kind event))
+                     key)
+          (throw 'found t)))
+      (forward-line 1))
+    (user-error "Pictl: the event is not in the table")))
+
+(defun pictl-session-mode--bookmark-record ()
+  "Return a bookmark record for the current row of a session table.
+The record names the socket or the file, and the arrival time and the
+kind of the row, so that a jump returns to the line."
+  (let ((session pictl-session-mode--session)
+        (event (list-mode-row-at-point)))
+    (unless (pictl-session-p session)
+      (user-error "Pictl: this buffer shows no session"))
+    (append
+     (list (format "pictl %s" (pictl-session-key session))
+           (cons 'handler #'pictl-session-mode--bookmark-jump)
+           (cons 'session (pictl-session-key session))
+           (cons 'file (pictl-session-file session)))
+     (when (pictl-event-p event)
+       (list (cons 'event (cons (pictl-event-time event)
+                                (pictl-event-kind event))))))))
+
+(defun pictl-session-mode--bookmark-jump (record)
+  "Jump to the session table row that RECORD names.
+A live session answers only while it is registered; a session read from a
+file is read again."
+  (let* ((file (alist-get 'file record))
+         (key (alist-get 'session record))
+         (session (if file
+                      (pictl-session-read file)
+                    (or (seq-find (lambda (session)
+                                    (equal (pictl-session-key session) key))
+                                  (pictl-sessions))
+                        (user-error "Pictl: %s is not running" key))))
+         (buffer (pictl-session-show session)))
+    (when-let* ((event (alist-get 'event record)))
+      (with-current-buffer buffer
+        (pictl-session-mode--goto-event event)))
+    buffer))
+
+(define-derived-mode pictl-session-mode list-mode "Pictl-Session"
+  "Table of the events of one Pi session.
+
+Every row is a `pictl-event', printed in the order of the log, oldest
+first, and the log is one session's, whether live or read from a file.
+`RET' shows the payload of the row at point, `g' reads the log again,
+and `C-x r m' stores a bookmark that names the socket or the file with
+the row.  `pictl-list-events' shows a running session and
+`pictl-list-session-file' shows a recorded one."
+  :interactive nil
+  (setq-local list-mode-columns (copy-tree pictl-session--columns t))
+  (setq-local list-mode-refresh-function #'pictl-session-mode--refresh)
+  (setq-local bookmark-make-record-function
+              #'pictl-session-mode--bookmark-record)
+  (list-mode-init))
+
+(defun pictl-session-show (session)
+  "Show SESSION as a table and return its buffer.
+One buffer per session, so a socket and a file keep their own, and a
+second call prints in the buffer that the first one made.  A live
+session reprints by itself when Pi sends an event."
+  (unless (pictl-session-p session)
+    (user-error "Pictl: no session given"))
+  (add-hook 'pictl-event-functions #'pictl-session-mode--follow)
+  (let ((buffer (get-buffer-create
+                 (pictl-session-mode--buffer-name session))))
+    (with-current-buffer buffer
+      (unless (derived-mode-p 'pictl-session-mode)
+        (pictl-session-mode))
+      (setq-local pictl-session-mode--session session)
+      (list-mode-set-rows session))
+    (pop-to-buffer buffer)
+    buffer))
+
+(defun pictl--read-session ()
+  "Return the running session that an interactive command shows.
+The only session answers without prompting, and several prompt by socket
+name.  With none the function signals `user-error', because this package
+discovers no session and adopts none."
+  (let ((sessions (pictl-sessions)))
+    (cond
+     ((null sessions) (user-error "Pictl: no running sessions"))
+     ((null (cdr sessions)) (car sessions))
+     (t (let ((choices (mapcar (lambda (session)
+                                 (cons (pictl-session-key session) session))
+                               sessions)))
+          (cdr (assoc (completing-read "Session: " choices nil t) choices)))))))
+
+;;;###autoload
+(defun pictl-list-events ()
+  "Show the event table of a running Pi session.
+A session whose connection died still answers, because its log outlives
+the transport that filled it."
+  (interactive)
+  (pictl-session-show (pictl--read-session)))
+
+;;;###autoload
+(defun pictl-list-session-file (file)
+  "Show the events of the Pi session logged in FILE.
+The table has no instance: the log is read, not connected."
+  (interactive "fSession file: ")
+  (pictl-session-show (pictl-session-read file)))
 
 ;;;###autoload
 (defun pictl-start (socket)

@@ -3,8 +3,8 @@
 ## Purpose
 
 `pictl.el`: Emacs Lisp client for the `pictl` control socket of a running Pi TUI.
-It starts Pi, edits and submits the Pi prompt draft, lists and answers extension dialogs, and
-records the events that Pi sends.
+It starts Pi, edits and submits the Pi prompt draft, lists and answers extension dialogs, records
+the events that Pi sends, and prints them as a table.
 One Emacs can drive several Pi sessions: a session is a `pictl-session` struct that logs events and
 holds the instance of the current connection, and every command takes that instance as its first
 argument.
@@ -14,16 +14,17 @@ License: AGPL-3.0-or-later.
 ## Layout
 
 - `pictl.el` — transport, JSON protocol, lifecycle, sessions and their event log, reading a
-  session file, commands, and the event hook.
+  session file, commands, the event hook, and the session table.
 - `test/pictl-test.el` — ERT suite for socket resolution, request encoding, response dispatch,
-  event hooks, instance and session state, the sequence and map methods, session files, and the
-  start and stop lifecycle. A pipe process stands in for a transport, and a temporary `.jsonl`
-  file stands in for Pi's log.
+  event hooks, instance and session state, the sequence and map methods, session files, the session
+  table, and the start and stop lifecycle. A pipe process stands in for a transport, and a temporary
+  `.jsonl` file stands in for Pi's log.
 - `flake.nix` — `nagy.emacs` config of `github:nagy/common`, which supplies `melpaBuild`, the ERT
   run, the lint gate and the dev shell; plus `checks.default`. It states nothing about the package itself: version, description,
   licence, homepage and maintainers come from the header of `pictl.el`, the socat pin is the
   `;; NIX-EMACS-PROGRAM:` annotation next to its defcustom, and the long prose is the file's
-  Commentary.
+  Commentary. The `emacs-list-mode` input supplies the one Elisp dependency, as `packageRequires`,
+  and `lint.extraEval` stubs the archive entry that package-lint wants for it.
 - `README.org` — user documentation.
 
 ## Build and test
@@ -36,7 +37,9 @@ License: AGPL-3.0-or-later.
 - `nix fmt` — treefmt and nixfmt. Never run the formatters standalone.
 - `nix develop` — Emacs, socat, and treefmt for interactive testing. socat is on `PATH` because of
   the annotation, not because of an `extraPackages` entry.
-- Ad-hoc suite: `emacs --batch -L . -L test -l test/pictl-test.el -f ert-run-tests-batch-and-exit`.
+- Ad-hoc suite: `emacs --batch -L . -L test -L ../emacs-list-mode -l test/pictl-test.el -f
+  ert-run-tests-batch-and-exit`, with `github:nagy/emacs-list-mode` checked out beside this
+  repository.
 
 ## Architecture
 
@@ -133,6 +136,29 @@ For a map, `map-do`, `map-elt`, `map-copy` and `mapp` are the ones to define, be
 `map-values`, `map-pairs`, `map-length`, `map-empty-p`, `map-contains-key` and `map-apply` answer
 through `map-do`.
 
+### Session table
+
+`pictl-session-mode` derives from `list-mode`, and its rows are the `pictl-event` objects of the
+session itself: `list-mode-set-rows` takes the session, because it is a `seqp`, and the row generics
+are methods on `pictl-event`, so no adapter struct stands between the log and the table.
+An event is a leaf, so `list-row-expanded`, `list-row-child-rows` and `list-row-expandable-p` answer
+nil and the two setters ignore their value.
+`pictl-session--columns` holds the three columns, and `pictl--event-detail` is the only place that
+knows how a kind reads on one line: a message names its role and its text, a dialog names itself,
+and any other kind prints its payload as one line of JSON.
+One buffer per session, named by `pictl-session-key`, so a socket and a file never share one, and
+`pictl-session-show` creates or updates the buffer that a second call finds.
+`pictl-session-mode--follow` rides `pictl-event-functions` and reprints the buffer of the session
+that received the event; it runs inside the process filter, so it finds that buffer by name and
+touches nothing else.
+A file session re-reads its log from `list-mode-refresh-function`, which `g` and `auto-revert-mode`
+call; a live session prints the log that it already collects.
+The bookmark record names the socket or the file, and the arrival time and kind of the row, which
+are plain data that the bookmark file can print and read; a jump finds the session again and moves
+point to the first row that carries that pair.
+`list-mode` is in no ELPA archive, so the flake input `emacs-list-mode` provides it as
+`packageRequires`, and `lint.extraEval` stubs the archive entry that package-lint insists on.
+
 ## Rules
 
 - Never silence a byte-compile warning. Fix it.
@@ -177,8 +203,10 @@ through `map-do`.
 - Tests stay transport-independent: no Pi process, no socat, no network. A pipe process stands in
   for a transport, a launcher is a `cl-letf' of `pictl-start-function`, and a session file is a
   temporary `.jsonl` file.
-- Do not require Magit, Projectile, or any third-party Elisp. The package uses Emacs built-ins and
-  socat only.
+- `list-mode` is the one third-party library the package loads, and it is a hard dependency of the
+  session table: the header names it, the flake provides it as `packageRequires`, and the lint gate
+  stubs the archive entry that package-lint wants. Do not add Magit, Projectile, or any other
+  third-party Elisp; everything else uses Emacs built-ins and socat.
 
 ## Conventions
 
@@ -197,10 +225,6 @@ through `map-do`.
 
 ## Open work
 
-- Add a table mode over a session, built on `nagy/emacs-list-mode`: a session is a `seqp` and an
-  event is a `mapp`, so the mode should need no adapter struct.  One buffer per session, with a
-  bookmark that names the socket or the file, and the row.  A file session is the same struct, so
-  the mode covers a recorded conversation and a live one without a branch.
 - Add `pictl-session-directory` and `pictl-session-files`, which encode a working directory to
   Pi's session directory name and list its files.  `pictl-session-read` takes one path today, and a
   file picker is what would need the list.  Keep it off `subagent-artifacts/`: a subagent
@@ -210,7 +234,7 @@ through `map-do`.
   `pictl-session-thread` would walk from the leaf to the root and apply the edits.
 - Link a live session to its file, once a `snapshot` event carries the session id, so the log of a
   running Pi can be read back from disk.
-- Add a dialog UI on `dialog.open` (minibuffer or `tabulated-list`).
+- Add a dialog UI on `dialog.open` (minibuffer or a second table).
 - Add a friendly rpiv `answers` command; `pictl-answer-dialog` currently takes a raw JSON value for
   custom dialogs.
 - Add a transient or minor-mode keymap for the commands.

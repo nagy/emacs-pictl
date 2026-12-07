@@ -11,6 +11,8 @@ Use it to send text from any Emacs buffer to Pi without copying and pasting, whi
 
 - Emacs 31.1 or later.
 - Pi with the =pictl= extension, which listens on the control socket.
+- [[https://github.com/nagy/emacs-list-mode][list-mode]], which the event table derives from.
+  It is not on any ELPA, so install it from its repository.
 - [[https://www.dest-unreach.org/socat/][socat]] when using an abstract Unix socket.
   The Nix package pins =socat= to its store path.
   A filesystem socket connects without =socat=.
@@ -275,6 +277,29 @@ The parsed entries keep =id= and =parentId=, so anything that needs the tree of 
 
 Reading is strict: a line that is not a JSON object signals =pictl-error= with its line number, and a path that is not a readable regular file signals =user-error=.
 A Pi that was killed mid-write leaves a truncated last line, which has to be removed before the file reads.
+
+* Event table
+
+=pictl-list-events= prints the events of a running session as a table, and =pictl-list-session-file= prints the events of a =jsonl= file:
+
+#+begin_example
+M-x pictl-list-events RET
+M-x pictl-list-session-file RET ~/.pi/agent/sessions/<session>.jsonl RET
+#+end_example
+
+Each row is one event, oldest first.
+=RET= shows the payload of the row at point: the text of a message, or the JSON that Pi sent.
+=g= reads the log again, =S= sorts by the column at point, and ={= and =}= narrow and widen the column.
+
+A live table reprints itself when Pi sends an event, so it fills as dialogs open and close.
+A file table reads its file again on =g=, so it follows a session that Pi is still writing.
+
+Every row is the =pictl-event= itself, and the table is a =list-mode= table.
+One buffer per session, so a socket and a file never share one, and point stays on its row across a reprint.
+
+=C-x r m= stores a bookmark.
+The record names the socket or the file and the row, so =C-x r b= returns to the same table and the same line.
+A live session has to run again before its bookmark jumps; a file is read again, so its bookmark works after a restart.
 
 * Library and protocol
 

@@ -20,9 +20,10 @@
 
 ;; ERT tests for the transport-independent helpers: socket resolution,
 ;; request encoding, response and event dispatch, instance state, the
-;; session and event structures, session files, and the start and stop
-;; lifecycle.  A pipe process stands in for a transport, and session
-;; files are temporary files, so no Pi, socat or network is involved.
+;; session and event structures, session files, the session table, and
+;; the start and stop lifecycle.  A pipe process stands in for a
+;; transport, and session files are temporary files, so no Pi, socat or
+;; network is involved.
 
 ;;; Code:
 
@@ -900,6 +901,151 @@ The caller deletes the file."
   (should (equal "main" (pictl-session-key
                           (pictl--make-session :socket "main"))))
   (should-not (pictl-session-file-p (pictl--make-session :socket "main"))))
+
+;;; Session table
+
+(defmacro pictl-test-with-table (session &rest body)
+  "Show SESSION as a table and run BODY in its buffer.
+`buffer' is the table buffer.  The buffer is killed and the current
+buffer restored afterwards, whether BODY fails or not."
+  (declare (indent 1) (debug t))
+  `(let ((original (current-buffer))
+         (buffer (pictl-session-show ,session)))
+     (unwind-protect
+         (with-current-buffer buffer ,@body)
+       (kill-buffer buffer)
+       (set-buffer original))))
+
+(ert-deftest pictl-test-session-table-prints-the-log ()
+  (let ((file (pictl-test-jsonl-file pictl-test-jsonl)))
+    (unwind-protect
+        (let ((session (pictl-session-read file)))
+          (pictl-test-with-table session
+            (should (derived-mode-p 'pictl-session-mode))
+            (should (= 5 (length list-mode-rows)))
+            ;; The rows are the events themselves: no adapter row.
+            (should (equal (pictl-session-events session) list-mode-rows))))
+      (delete-file file))))
+
+(ert-deftest pictl-test-session-table-cells ()
+  (let ((file (pictl-test-jsonl-file pictl-test-jsonl)))
+    (unwind-protect
+        (let* ((session (pictl-session-read file))
+               (cells (lambda (n)
+                        (list-row-cells (seq-elt session n)
+                                        pictl-session--columns))))
+          (should (string-match-p "\\`[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\\'"
+                                  (aref (funcall cells 0) 0)))
+          (should (equal "session" (aref (funcall cells 0) 1)))
+          (should (string-prefix-p "{\"type\":\"session\""
+                                   (aref (funcall cells 0) 2)))
+          (should (equal "message" (aref (funcall cells 4) 1)))
+          (should (equal "assistant: hello bye" (aref (funcall cells 4) 2)))
+          (should (string-match-p "\\`[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\\'"
+                                  (aref (funcall cells 4) 0))))
+      (delete-file file))))
+
+(ert-deftest pictl-test-session-detail-cuts-to-the-width ()
+  (let* ((pictl-session-detail-width 5)
+         (event (pictl--make-event
+                 :kind "message"
+                 :payload '((message (role . "user")
+                                     (content . "hello there"))))))
+    (should (equal "user…" (pictl--event-detail event)))))
+
+(ert-deftest pictl-test-session-detail-without-a-payload ()
+  (should (equal "" (pictl--event-detail (pictl--make-event :kind "snapshot")))))
+
+(ert-deftest pictl-test-session-table-follows-a-live-session ()
+  (let* ((session (pictl--make-session :socket "table"))
+         (instance (pictl--make-instance :socket "table" :session session)))
+    (pictl-test-with-table session
+      (should-not list-mode-rows)
+      (pictl--run-event
+       instance
+       '((event . "dialog.open")
+         (dialog (id . 7) (kind . "select") (title . "pick"))))
+      (should (= 1 (length list-mode-rows)))
+      (should (equal "dialog.open"
+                     (pictl-event-kind (car list-mode-rows))))
+      (should (equal "#7 select — pick"
+                     (pictl--event-detail (car list-mode-rows)))))))
+
+(ert-deftest pictl-test-session-table-rereads-a-file ()
+  (let ((file (pictl-test-jsonl-file pictl-test-jsonl)))
+    (unwind-protect
+        (let ((session (pictl-session-read file)))
+          (pictl-test-with-table session
+            (should (= 5 (length list-mode-rows)))
+            (with-temp-file file
+              (insert pictl-test-jsonl
+                      "{\"type\":\"custom\",\"id\":\"c9\","
+                      "\"timestamp\":\"2026-11-28T14:16:00.000Z\"}\n"))
+            (list-mode-revert)
+            (should (= 6 (length list-mode-rows)))
+            (should (equal "custom"
+                           (pictl-event-kind (car (last list-mode-rows)))))))
+      (delete-file file))))
+
+(ert-deftest pictl-test-session-table-bookmark-round-trip ()
+  (let ((file (pictl-test-jsonl-file pictl-test-jsonl)))
+    (unwind-protect
+        (let* ((session (pictl-session-read file))
+               (target (seq-elt session 3))
+               (buffer (pictl-session-show session)))
+          (with-current-buffer buffer
+            (pictl-session-mode--goto-event
+             (cons (pictl-event-time target) (pictl-event-kind target))))
+          (let ((record (with-current-buffer buffer
+                          (bookmark-make-record))))
+            (should (equal file (alist-get 'file record)))
+            (should (equal (file-truename file)
+                           (alist-get 'session record)))
+            (kill-buffer buffer)
+            (let ((jumped (pictl-session-mode--bookmark-jump record)))
+              (unwind-protect
+                  (with-current-buffer jumped
+                    (should (equal "message"
+                                   (pictl-event-kind
+                                    (list-mode-key-at-point))))
+                    (should (equal (pictl-event-time target)
+                                   (pictl-event-time
+                                    (list-mode-key-at-point)))))
+                (kill-buffer jumped)))))
+      (delete-file file))))
+
+(ert-deftest pictl-test-session-bookmark-requires-a-running-session ()
+  (let ((record (list "pictl main"
+                      (cons 'handler #'pictl-session-mode--bookmark-jump)
+                      (cons 'session "main")))
+        (pictl--sessions nil))
+    (should-error (pictl-session-mode--bookmark-jump record)
+                  :type 'user-error)))
+
+(ert-deftest pictl-test-event-show-prints-the-payload ()
+  (let* ((file (pictl-test-jsonl-file pictl-test-jsonl))
+         (session (pictl-session-read file)))
+    (unwind-protect
+        (progn
+          (pictl-event-show (seq-elt session 4))
+          (with-current-buffer "*pictl-event*"
+            (should (string-match-p "message" (buffer-string)))
+            (should (string-match-p "hello\nbye" (buffer-string)))
+            (kill-buffer))
+          (pictl-event-show (seq-elt session 0))
+          (with-current-buffer "*pictl-event*"
+            (should (string-match-p "\"id\": \"01a2\"" (buffer-string)))
+            (kill-buffer)))
+      (delete-file file))))
+
+(ert-deftest pictl-test-read-session-requires-one ()
+  (let ((pictl--sessions nil))
+    (should-error (pictl--read-session) :type 'user-error)))
+
+(ert-deftest pictl-test-read-session-uses-the-lone-one ()
+  (let* ((session (pictl--make-session :socket "main"))
+         (pictl--sessions (list session)))
+    (should (eq session (pictl--read-session)))))
 
 (provide 'pictl-test)
 ;;; pictl-test.el ends here
