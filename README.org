@@ -1,8 +1,9 @@
 #+title:   pictl.el — control Pi coding-agent sessions from Emacs
 #+options: toc:2
 
-=pictl.el= is an Emacs client for =pictl=, the control socket of a Pi coding agent.
-It launches Pi, edits and submits the Pi prompt draft, and lists, displays, and answers the extension dialogs the Pi TUI shows.
+=pictl.el= is an Emacs client for a Pi coding agent.
+It drives Pi two ways: over =pictl=, the control socket of a running Pi TUI, and over Pi's own RPC mode, which needs no extension.
+It launches Pi, sends a prompt or edits the draft, lists, displays, and answers extension dialogs, and records the events as a table.
 One Emacs can drive several Pi sessions.
 
 Use it to send text from any Emacs buffer to Pi without copying and pasting, while Pi keeps running in its own terminal.
@@ -10,7 +11,8 @@ Use it to send text from any Emacs buffer to Pi without copying and pasting, whi
 * Requirements
 
 - Emacs 31.1 or later.
-- Pi with the =pictl= extension, which listens on the control socket.
+- Pi with the =pictl= extension when using the control socket.
+  RPC mode needs no extension.
 - [[https://github.com/nagy/emacs-list-mode][list-mode]], which the event table derives from.
   It is not on any ELPA, so install it from its repository.
 - [[https://www.dest-unreach.org/socat/][socat]] when using an abstract Unix socket.
@@ -88,14 +90,19 @@ Interactive commands select the instance for you.
 
 ** Edit and submit the prompt
 
-| Command                | Action                                      |
-|------------------------+---------------------------------------------|
-| =pictl-set-region=     | Replace the Pi prompt draft with the region. |
-| =pictl-set-text=       | Prompt for text and replace the draft.       |
-| =pictl-insert-region=  | Insert the region at the Pi prompt cursor.   |
-| =pictl-insert-text=    | Prompt for text and insert it at the cursor. |
-| =pictl-submit=         | Submit the draft as if Enter were pressed.   |
-| =pictl-clear=          | Clear the draft.                             |
+| Command               | Action                                                            |
+|-----------------------+-------------------------------------------------------------------|
+| =pictl-prompt=        | Send a prompt: set and submit over the socket, =prompt= over RPC. |
+| =pictl-set-region=    | Replace the Pi prompt draft with the region.                      |
+| =pictl-set-text=      | Prompt for text and replace the draft.                            |
+| =pictl-insert-region= | Insert the region at the Pi prompt cursor.                        |
+| =pictl-insert-text=   | Prompt for text and insert it at the cursor.                      |
+| =pictl-submit=        | Submit the draft as if Enter were pressed.                        |
+| =pictl-clear=         | Clear the draft.                                                  |
+
+The draft commands need the control socket; an RPC instance has no draft and signals =user-error=.
+Use =pictl-prompt= there.
+=pictl-abort=, =pictl-set-model=, and =pictl-set-thinking-level= need an RPC instance.
 
 ** Inspect Pi and its dialogs
 
@@ -115,6 +122,8 @@ When a command prompts for a dialog, it offers only the answerable ones.
 
 A dialog can also be answered from the terminal while it is open.
 The first answer, local or remote, wins; the other side receives =already_answered=.
+An RPC instance answers from its own record of =extension_ui_request= lines, because Pi cannot list them again; a dialog that Pi timed out on stays listed until it is answered or cancelled.
+=pictl-keys= and =pictl-screen-dialog= need the control socket.
 
 ** Suggested key bindings
 
@@ -123,6 +132,18 @@ The first answer, local or remote, wins; the other side receives =already_answer
 (keymap-set global-map "C-c p i" #'pictl-insert-region)
 (keymap-set global-map "C-c p RET" #'pictl-submit)
 #+end_src
+
+* RPC mode
+
+=pictl-start-rpc= runs Pi in RPC mode itself and speaks the line protocol over its standard input and output.
+No extension and no socket are involved:
+
+#+begin_src emacs-lisp
+(pictl-start-rpc '("pi" "--mode" "rpc"))
+#+end_src
+
+The optional second argument labels the instance and its session; it defaults to =rpc:<program>=.
+Such an instance joins =pictl-instances=, =pictl-sessions=, the event log and the table exactly like a socket instance.
 
 * Multiple instances
 
@@ -141,7 +162,8 @@ Each element is a =pictl-instance=:
 (mapc #'pictl-state (pictl-instances))
 #+end_src
 
-Pass an instance to =pictl-stop= to close its socket, remove it from =pictl-instances=, and kill the process returned by the launcher, when there is one.
+Pass an instance to =pictl-stop= to close its transport, remove it from =pictl-instances=, and kill the process returned by the launcher, when there is one.
+An RPC child gets its standard input closed and =pictl-stop-grace= seconds to settle before it is killed.
 The session leaves =pictl-sessions= too, with its log:
 
 #+begin_src emacs-lisp
@@ -191,6 +213,13 @@ It then speaks the line protocol over socat's standard input and output.
 A filesystem path uses =make-network-process= with =:family 'local= and connects without socat.
 The Pi extension binds the abstract namespace, so a path needs a server that binds one.
 
+* RPC transport
+
+=pictl-start-rpc= starts the command itself, so Emacs owns the child process.
+It writes one JSON object per line to the command's standard input and reads the same from its standard output; diagnostics go to a separate buffer that a connection error quotes.
+The transport opens on the first request, as the socket does, and the sentinel reaps the instance when the command exits.
+An instance whose command died is revived by starting it again with the same label.
+
 * Events
 
 =pictl-event-functions= receives every event as a parsed alist.
@@ -231,7 +260,7 @@ An event from one of several instances names its sender:
 (defun my-pictl-event (event)
   (message "%s: %s"
            (pictl-instance-socket (alist-get 'pictl-instance event))
-           (alist-get 'event event)))
+           (alist-get 'type event)))
 
 (add-hook 'pictl-event-functions #'my-pictl-event)
 #+end_src
@@ -314,11 +343,12 @@ It sends an operation on an instance, with optional fields, and returns the resp
 It signals =pictl-error= on an error response, a closed connection, or a timeout.
 It never returns a partial response alist.
 
-The protocol is newline-delimited JSON.
-Requests carry =id=, =op=, and operation fields.
-Responses echo =id= and =op= and carry =ok=; an error carries =code= and =message=.
-Events carry =event=.
-See the =pictl= Pi extension for the operation list and event shapes.
+The protocol is newline-delimited JSON on both transports.
+Requests carry =id=, an operation name, and the operation fields; the socket names it =op= and RPC mode names it =type=.
+Replies carry =type= =response=, the operation as =command=, a =success= boolean, and the payload under =data=; an error nests =code= and =message= on the socket and is one string in RPC mode.
+Events carry =type=, and a reply is the only record whose =type= is =response=.
+See the =pictl= Pi extension for the socket operation list, and Pi's RPC documentation for its commands and events.
+=pictl-request= sends the same operation to either transport.
 
 * Security
 

@@ -82,7 +82,8 @@ instance alone."
   (should-error (pictl--normalize-socket "") :type 'user-error))
 
 (ert-deftest pictl-test-request-line ()
-  (let* ((line (pictl--request-line 7 "editor.set" '((text . "hi"))))
+  (let* ((instance (pictl--make-instance :socket "test"))
+         (line (pictl--request-line instance 7 "editor.set" '((text . "hi"))))
          (parsed (json-parse-string (string-trim line)
                                     :object-type 'alist
                                     :array-type 'list)))
@@ -90,8 +91,24 @@ instance alone."
     (should (equal (alist-get 'op parsed) "editor.set"))
     (should (equal (alist-get 'text parsed) "hi"))))
 
+(ert-deftest pictl-test-request-line-for-rpc ()
+  (let* ((instance (pictl--make-instance :socket "rpc:pi" :protocol 'rpc))
+         (line (pictl--request-line instance "3" "prompt" '((message . "hi"))))
+         (parsed (json-parse-string (string-trim line)
+                                    :object-type 'alist
+                                    :array-type 'list)))
+    (should (equal (alist-get 'type parsed) "prompt"))
+    (should-not (alist-get 'op parsed))
+    (should (equal (alist-get 'id parsed) "3"))
+    (should (equal (alist-get 'message parsed) "hi"))))
+
+(ert-deftest pictl-test-request-ids-are-strings-on-rpc ()
+  (let ((instance (pictl--make-instance :socket "rpc:pi" :protocol 'rpc)))
+    (should (equal (pictl--next-id instance) "1"))))
+
 (ert-deftest pictl-test-request-line-keeps-json-false ()
-  (let* ((line (pictl--request-line 1 "dialog.answer"
+  (let* ((instance (pictl--make-instance :socket "test"))
+         (line (pictl--request-line instance 1 "dialog.answer"
                                     '((value . :json-false))))
          (parsed (json-parse-string (string-trim line)
                                     :object-type 'alist
@@ -103,8 +120,8 @@ instance alone."
     (setf (pictl-instance-pending instance) (list (cons 1 nil)))
     (pictl--filter process "{\"id\":1,")
     (should-not (cdr (assoc 1 (pictl-instance-pending instance))))
-    (pictl--filter process "\"ok\":true}\n")
-    (should (eq t (alist-get 'ok
+    (pictl--filter process "\"type\":\"response\",\"success\":true}\n")
+    (should (eq t (alist-get 'success
                              (cdr (assoc 1
                                          (pictl-instance-pending
                                           instance))))))))
@@ -130,11 +147,12 @@ instance alone."
   (pictl-test-with-instance
     (setf (pictl-instance-pending instance) (list (cons 7 nil)))
     (pictl--handle-line instance process
-                        "{\"id\":7,\"ok\":true,\"text\":\"hi\"}")
+                        "{\"id\":7,\"type\":\"response\",\"success\":true,\"data\":{\"text\":\"hi\"}}")
     (should (equal (alist-get 'text
-                              (cdr (assoc 7
-                                          (pictl-instance-pending
-                                           instance))))
+                              (alist-get 'data
+                                         (cdr (assoc 7
+                                                     (pictl-instance-pending
+                                                      instance)))))
                    "hi"))))
 
 (ert-deftest pictl-test-handle-event-names-instance ()
@@ -142,21 +160,33 @@ instance alone."
     (let* ((seen nil)
            (pictl-event-functions (list (lambda (event) (push event seen)))))
       (pictl--handle-line instance process
-                          "{\"event\":\"dialog.open\",\"dialog\":{\"id\":3}}")
-      (should (equal (alist-get 'event (car seen)) "dialog.open"))
+                          "{\"type\":\"dialog.open\",\"dialog\":{\"id\":3}}")
+      (should (equal (alist-get 'type (car seen)) "dialog.open"))
       (should (equal (alist-get 'id (alist-get 'dialog (car seen))) 3))
       (should (eq (alist-get 'pictl-instance (car seen)) instance))
       (should (eq (alist-get 'pictl-process (car seen)) process)))))
 
 (ert-deftest pictl-test-check-response-ok ()
-  (let ((response '((ok . t) (text . "x"))))
-    (should (eq (pictl--check-response response) response))))
+  (let* ((response '((id . 1) (type . "response") (success . t)
+                     (data (text . "x"))))
+         (checked (pictl--check-response response)))
+    (should (eq t (alist-get 'success checked)))
+    (should (equal "x" (alist-get 'text checked)))))
 
 (ert-deftest pictl-test-check-response-error ()
   (should-error
    (pictl--check-response
-    '((ok . :json-false)
+    '((type . "response")
+      (success . :json-false)
       (error . ((code . "not_open") (message . "no")))))
+   :type 'pictl-error))
+
+(ert-deftest pictl-test-check-response-error-string ()
+  (should-error
+   (pictl--check-response
+    '((type . "response")
+      (success . :json-false)
+      (error . "Model not found: invalid/model")))
    :type 'pictl-error))
 
 (ert-deftest pictl-test-answerable-dialogs-keeps-top ()
@@ -173,7 +203,7 @@ instance alone."
   (pictl-test-with-instance
     (pictl--handle-line
      instance process
-     "{\"ok\":false,\"error\":{\"code\":\"too_large\",\"message\":\"line exceeds 1 MiB\"}}")
+     "{\"type\":\"response\",\"success\":false,\"error\":{\"code\":\"too_large\",\"message\":\"line exceeds 1 MiB\"}}")
     (should (equal (pictl-instance-last-error instance)
                    "line exceeds 1 MiB (too_large)"))))
 
@@ -416,7 +446,9 @@ instance alone."
                                                     :object-type 'alist))
                         (id (alist-get 'id request))
                         (cell (assoc id (pictl-instance-pending instance))))
-                   (setcdr cell (list (cons 'id id) (cons 'ok t)))))))
+                   (setcdr cell (list (cons 'id id)
+                                      (cons 'type "response")
+                                      (cons 'success t)))))))
       (pictl--request instance "state")
       (alist-get 'id (json-parse-string (string-trim line)
                                         :object-type 'alist)))))
@@ -426,12 +458,16 @@ instance alone."
                 :type 'user-error))
 
 (ert-deftest pictl-test-request-line-rejects-reserved-fields ()
-  (should-error (pictl--request-line 1 "state" '((id . 2)))
-                :type 'user-error)
-  (should-error (pictl--request-line 1 "state" '((op . "state")))
-                :type 'user-error)
-  (should-error (pictl--request-line 1 "state" '(("id" . 2)))
-                :type 'user-error))
+  (let ((instance (pictl--make-instance :socket "test"))
+        (rpc (pictl--make-instance :socket "rpc:pi" :protocol 'rpc)))
+    (should-error (pictl--request-line instance 1 "state" '((id . 2)))
+                  :type 'user-error)
+    (should-error (pictl--request-line instance 1 "state" '((op . "state")))
+                  :type 'user-error)
+    (should-error (pictl--request-line rpc 1 "state" '((type . "state")))
+                  :type 'user-error)
+    (should-error (pictl--request-line instance 1 "state" '(("id" . 2)))
+                  :type 'user-error)))
 
 (ert-deftest pictl-test-request-ids-are-per-instance ()
   (pictl-test-with-instance
@@ -463,8 +499,8 @@ instance alone."
       (let ((pictl-event-functions
              (list (lambda (_event) (error "Boom"))
                    (lambda (event) (setq seen event)))))
-        (pictl--run-event instance '((event . "dialog.open")))
-        (should (equal (alist-get 'event seen) "dialog.open"))
+        (pictl--run-event instance '((type . "dialog.open")))
+        (should (equal (alist-get 'type seen) "dialog.open"))
         (should (eq (alist-get 'pictl-instance seen) instance))
         (should (eq (alist-get 'pictl-process seen) process))))))
 
@@ -491,7 +527,7 @@ instance alone."
     (setf (pictl-instance-connected instance) nil)
     (pictl--handle-line instance process "not json")
     (should-not (pictl-instance-connected instance))
-    (pictl--handle-line instance process "{\"event\":\"snapshot\"}")
+    (pictl--handle-line instance process "{\"type\":\"snapshot\"}")
     (should (pictl-instance-connected instance))))
 
 (ert-deftest pictl-test-sentinel-before-connect-keeps-instance ()
@@ -694,10 +730,10 @@ instance alone."
   (pictl-test-with-instance
     (let ((session (pictl--make-session :socket "test")))
       (setf (pictl-instance-session instance) session)
-      (pictl--run-event instance '((event . "dialog.open") (dialogs)))
+      (pictl--run-event instance '((type . "dialog.open") (dialogs)))
       (should (equal '("dialog.open")
                      (seq-map #'pictl-event-kind session)))
-      (should (equal '((event . "dialog.open") (dialogs))
+      (should (equal '((type . "dialog.open") (dialogs))
                      (pictl-event-payload (seq-elt session 0))))
       (should (numberp (pictl-event-time (seq-elt session 0)))))))
 
@@ -707,7 +743,7 @@ instance alone."
           (pictl-event-limit 2))
       (setf (pictl-instance-session instance) session)
       (dolist (kind '("one" "two" "three"))
-        (pictl--run-event instance (list (cons 'event kind))))
+        (pictl--run-event instance (list (cons 'type kind))))
       (should (equal '("two" "three")
                      (seq-map #'pictl-event-kind session))))))
 
@@ -717,7 +753,7 @@ instance alone."
           (pictl-event-limit nil))
       (setf (pictl-instance-session instance) session)
       (dolist (kind '("one" "two" "three"))
-        (pictl--run-event instance (list (cons 'event kind))))
+        (pictl--run-event instance (list (cons 'type kind))))
       (should (= 3 (seq-length session))))))
 
 (ert-deftest pictl-test-sentinel-keeps-the-session ()
@@ -852,7 +888,7 @@ The caller deletes the file."
                               '((role . "system") (content . "")))))
           (should (equal "plain" (pictl-message-text
                                    '((role . "system") (content . "plain")))))
-      (delete-file file)))))
+         (delete-file file)))))
 
 (ert-deftest pictl-test-read-session-file-rejects-a-directory ()
   (should-error (pictl-session-read temporary-file-directory)
@@ -963,8 +999,11 @@ buffer restored afterwards, whether BODY fails or not."
       (should-not list-mode-rows)
       (pictl--run-event
        instance
-       '((event . "dialog.open")
+       '((type . "dialog.open")
          (dialog (id . 7) (kind . "select") (title . "pick"))))
+      ;; The follow hook schedules the reprint so a streaming run cannot
+      ;; stall the filter.
+      (sleep-for 0.15)
       (should (= 1 (length list-mode-rows)))
       (should (equal "dialog.open"
                      (pictl-event-kind (car list-mode-rows))))
@@ -1046,6 +1085,281 @@ buffer restored afterwards, whether BODY fails or not."
   (let* ((session (pictl--make-session :socket "main"))
          (pictl--sessions (list session)))
     (should (eq session (pictl--read-session)))))
+
+;;; RPC mode
+
+(defun pictl-test-make-rpc-instance (&optional label)
+  "Return a live RPC test instance labelled LABEL."
+  (let ((instance (pictl-test-make-instance (or label "rpc:test"))))
+    (setf (pictl-instance-protocol instance) 'rpc
+          (pictl-instance-command instance) '("pi" "--mode" "rpc"))
+    instance))
+
+(ert-deftest pictl-test-start-rpc-registers-an-instance ()
+  (let ((pictl--instances nil)
+        (pictl--sessions nil))
+    (cl-letf (((symbol-function 'executable-find) (lambda (_) "/bin/pi")))
+      (let ((instance (pictl-start-rpc '("pi" "--mode" "rpc"))))
+        (should (eq 'rpc (pictl-instance-protocol instance)))
+        (should (equal '("pi" "--mode" "rpc")
+                       (pictl-instance-command instance)))
+        (should (equal "rpc:pi" (pictl-instance-socket instance)))
+        (should (equal (list instance) (pictl-instances)))
+        (should (= 1 (length (pictl-sessions))))
+        (should (eq instance
+                    (pictl-session-instance (car (pictl-sessions)))))
+        (should (equal "rpc:pi"
+                       (pictl-session-key (car (pictl-sessions)))))))))
+
+(ert-deftest pictl-test-start-rpc-takes-a-label ()
+  (let ((pictl--instances nil)
+        (pictl--sessions nil))
+    (cl-letf (((symbol-function 'executable-find) (lambda (_) "/bin/pi")))
+      (should (equal "work"
+                     (pictl-instance-socket
+                      (pictl-start-rpc '("pi") "work")))))))
+
+(ert-deftest pictl-test-start-rpc-refuses-duplicate-label ()
+  (let ((pictl--instances nil)
+        (pictl--sessions nil))
+    (cl-letf (((symbol-function 'executable-find) (lambda (_) "/bin/pi")))
+      (should-error (pictl-start-rpc '("pi") "") :type 'user-error)
+      (should-error (pictl-start-rpc '("pi") 'work) :type 'user-error)
+      (pictl-start-rpc '("pi") "work")
+      (should-error (pictl-start-rpc '("pi") "work") :type 'user-error))))
+
+(ert-deftest pictl-test-start-rpc-checks-the-command ()
+  (should-error (pictl-start-rpc nil) :type 'user-error)
+  (should-error (pictl-start-rpc '("pi" 3)) :type 'user-error)
+  (cl-letf (((symbol-function 'executable-find) #'ignore))
+    (should-error (pictl-start-rpc '("no-such-pi")) :type 'user-error)))
+
+(ert-deftest pictl-test-start-rpc-keeps-the-starting-directory ()
+  (let ((pictl--instances nil)
+        (pictl--sessions nil)
+        (seen nil)
+        (transport (make-pipe-process :name "pictl-test-rpc-directory"
+                                      :buffer nil
+                                      :noquery t
+                                      :sentinel #'ignore)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'executable-find) (lambda (_) "/bin/pi")))
+          (let ((default-directory "/tmp/"))
+            (let ((instance (pictl-start-rpc '("pi"))))
+              (should (equal "/tmp/" (pictl-instance-directory instance)))
+              (cl-letf (((symbol-function 'make-process)
+                         (lambda (&rest _)
+                           (setq seen default-directory)
+                           transport)))
+                (let ((default-directory "/")
+                      (stderr nil))
+                  (pictl--start-process instance)
+                  (setq stderr (pictl-instance-stderr-buffer instance))
+                  (when (buffer-live-p stderr) (kill-buffer stderr))))
+              (should (equal "/tmp/" seen)))))
+      (delete-process transport))))
+
+(ert-deftest pictl-test-socat-missing-leaves-no-stderr-buffer ()
+  (pictl-test-with-instance
+    (let ((pictl-socat-program "pictl-no-such-socat"))
+      (should-error (pictl--start-process instance) :type 'user-error))
+    (should-not (seq-find (lambda (each)
+                            (equal (buffer-name each) " *pictl-stderr*"))
+                          (buffer-list)))))
+
+(ert-deftest pictl-test-stop-closes-rpc-stdin-first ()
+  (pictl-test-with-instance
+    (setf (pictl-instance-protocol instance) 'rpc)
+    (let ((pictl-stop-grace 0)
+          eof
+          killed)
+      (cl-letf (((symbol-function 'process-send-eof)
+                 (lambda (_process) (setq eof t)))
+                ((symbol-function 'accept-process-output)
+                 (lambda (&rest _) nil))
+                ((symbol-function 'delete-process)
+                 (lambda (each) (setq killed each))))
+        (pictl-stop instance)
+        (should eof)
+        (should (eq killed process))))))
+
+(ert-deftest pictl-test-transport-runs-the-rpc-command ()
+  (pictl-test-with-instance
+    (setf (pictl-instance-protocol instance) 'rpc
+          (pictl-instance-command instance) '("pi" "--mode" "rpc"))
+    (let ((args nil)
+          (stderr nil))
+      (cl-letf (((symbol-function 'make-process)
+                 (lambda (&rest plist) (setq args plist) process)))
+        (should (eq process (pictl--start-process instance)))
+        (should (equal '("pi" "--mode" "rpc") (plist-get args :command)))
+        (should (eq 'pipe (plist-get args :connection-type)))
+        (setq stderr (pictl-instance-stderr-buffer instance))
+        (should (buffer-live-p stderr)))
+      (when (buffer-live-p stderr) (kill-buffer stderr)))))
+
+(ert-deftest pictl-test-draft-commands-reject-a-non-instance ()
+  (should-error (pictl-set-text "nope" "x") :type 'user-error)
+  (should-error (pictl-abort "nope") :type 'user-error))
+
+(ert-deftest pictl-test-draft-commands-need-a-socket ()
+  (let ((instance (pictl-test-make-rpc-instance)))
+    (unwind-protect
+        (progn
+          (should-error (pictl-set-text instance "x") :type 'user-error)
+          (should-error (pictl-insert-text instance "x") :type 'user-error)
+          (should-error (pictl-submit instance) :type 'user-error)
+          (should-error (pictl-clear instance) :type 'user-error))
+      (delete-process (pictl-instance-process instance)))))
+
+(ert-deftest pictl-test-rpc-commands-need-an-rpc-instance ()
+  (pictl-test-with-instance
+    (should-error (pictl-abort instance) :type 'user-error)
+    (should-error (pictl-set-model instance "p" "m") :type 'user-error)
+    (should-error (pictl-set-thinking-level instance "low")
+                  :type 'user-error)))
+
+(ert-deftest pictl-test-rpc-prompt-uses-the-prompt-command ()
+  (let ((instance (pictl-test-make-rpc-instance))
+        (calls nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'pictl--request)
+                   (lambda (_instance op &optional fields)
+                     (push (cons op fields) calls)
+                     '((success . t)))))
+          (pictl-prompt instance "hi")
+          (should (equal '(("prompt" (message . "hi"))) calls)))
+      (delete-process (pictl-instance-process instance)))))
+
+(ert-deftest pictl-test-prompt-uses-the-draft-over-socket ()
+  (pictl-test-with-instance
+    (let (calls)
+      (cl-letf (((symbol-function 'pictl--request)
+                 (lambda (_instance op &optional fields)
+                   (push (cons op fields) calls)
+                   '((success . t)))))
+        (pictl-prompt instance "hi")
+        (should (equal '(("editor.submit")
+                         ("editor.set" (text . "hi")))
+                       calls))))))
+
+(ert-deftest pictl-test-rpc-dialog-opens ()
+  (let ((instance (pictl-test-make-rpc-instance)))
+    (unwind-protect
+        (let ((session (pictl--make-session :socket "rpc:test")))
+          (setf (pictl-instance-session instance) session)
+          (pictl--handle-line
+           instance (pictl-instance-process instance)
+           "{\"type\":\"extension_ui_request\",\"id\":\"d1\",\"method\":\"select\",\"title\":\"Pick\",\"options\":[\"A\",\"B\"]}")
+          (should (equal '("dialog.open")
+                         (seq-map #'pictl-event-kind session)))
+          (let ((dialogs (pictl-list-dialogs instance)))
+            (should (= 1 (length dialogs)))
+            (should (equal "select" (alist-get 'kind (car dialogs))))
+            (should (eq t (alist-get 'focused (car dialogs))))
+            (should (equal '("A" "B") (alist-get 'options (car dialogs))))))
+      (delete-process (pictl-instance-process instance)))))
+
+(ert-deftest pictl-test-rpc-dialog-answer-sends-the-response ()
+  (let ((instance (pictl-test-make-rpc-instance))
+        (sent nil))
+    (unwind-protect
+        (let ((session (pictl--make-session :socket "rpc:test")))
+          (setf (pictl-instance-session instance) session)
+          (pictl--handle-line
+           instance (pictl-instance-process instance)
+           "{\"type\":\"extension_ui_request\",\"id\":\"d1\",\"method\":\"select\",\"options\":[\"A\",\"B\"]}")
+          (cl-letf (((symbol-function 'process-send-string)
+                     (lambda (_process string) (setq sent string))))
+            (pictl-answer-dialog instance "d1" "B"))
+          (let ((reply (json-parse-string (string-trim sent)
+                                         :object-type 'alist)))
+            (should (equal (alist-get 'type reply) "extension_ui_response"))
+            (should (equal (alist-get 'id reply) "d1"))
+            (should (equal (alist-get 'value reply) "B")))
+          (should-not (pictl-list-dialogs instance))
+          (should (equal '("dialog.open" "dialog.close")
+                         (seq-map #'pictl-event-kind session))))
+      (delete-process (pictl-instance-process instance)))))
+
+(ert-deftest pictl-test-rpc-confirm-answer-uses-confirmed ()
+  (let ((instance (pictl-test-make-rpc-instance))
+        (sent nil))
+    (unwind-protect
+        (progn
+          (setf (pictl-instance-session instance)
+                (pictl--make-session :socket "rpc:test"))
+          (pictl--handle-line
+           instance (pictl-instance-process instance)
+           "{\"type\":\"extension_ui_request\",\"id\":\"d2\",\"method\":\"confirm\",\"title\":\"Sure?\"}")
+          (cl-letf (((symbol-function 'process-send-string)
+                     (lambda (_process string) (setq sent string))))
+            (pictl-answer-dialog instance "d2" t))
+          (let ((reply (json-parse-string (string-trim sent)
+                                         :object-type 'alist)))
+            (should (eq t (alist-get 'confirmed reply)))
+            (should-not (alist-get 'value reply))))
+      (delete-process (pictl-instance-process instance)))))
+
+(ert-deftest pictl-test-rpc-cancel-dialog ()
+  (let ((instance (pictl-test-make-rpc-instance))
+        (sent nil))
+    (unwind-protect
+        (progn
+          (setf (pictl-instance-session instance)
+                (pictl--make-session :socket "rpc:test"))
+          (pictl--handle-line
+           instance (pictl-instance-process instance)
+           "{\"type\":\"extension_ui_request\",\"id\":\"d3\",\"method\":\"input\",\"title\":\"Name\"}")
+          (cl-letf (((symbol-function 'process-send-string)
+                     (lambda (_process string) (setq sent string))))
+            (pictl-cancel-dialog instance "d3"))
+          (let ((reply (json-parse-string (string-trim sent)
+                                         :object-type 'alist)))
+            (should (eq t (alist-get 'cancelled reply)))
+            (should-not (alist-get 'value reply)))
+          (should-not (pictl-list-dialogs instance)))
+      (delete-process (pictl-instance-process instance)))))
+
+(ert-deftest pictl-test-rpc-fire-and-forget-keeps-its-type ()
+  (let ((instance (pictl-test-make-rpc-instance)))
+    (unwind-protect
+        (let ((session (pictl--make-session :socket "rpc:test")))
+          (setf (pictl-instance-session instance) session)
+          (pictl--handle-line
+           instance (pictl-instance-process instance)
+           "{\"type\":\"extension_ui_request\",\"id\":\"n1\",\"method\":\"notify\",\"message\":\"hi\"}")
+          (should (equal '("extension_ui_request")
+                         (seq-map #'pictl-event-kind session)))
+          (should-not (pictl-list-dialogs instance)))
+      (delete-process (pictl-instance-process instance)))))
+
+(ert-deftest pictl-test-rpc-confirm-false-uses-json-false ()
+  (let ((instance (pictl-test-make-rpc-instance))
+        (sent nil))
+    (unwind-protect
+        (progn
+          (setf (pictl-instance-session instance)
+                (pictl--make-session :socket "rpc:test"))
+          (pictl--handle-line
+           instance (pictl-instance-process instance)
+           "{\"type\":\"extension_ui_request\",\"id\":\"d4\",\"method\":\"confirm\",\"title\":\"Sure?\"}")
+          (cl-letf (((symbol-function 'process-send-string)
+                     (lambda (_process string) (setq sent string))))
+            (pictl-answer-dialog instance "d4" :json-false))
+          (let ((reply (json-parse-string (string-trim sent)
+                                          :object-type 'alist
+                                          :false-object :json-false)))
+            (should (eq :json-false (alist-get 'confirmed reply)))))
+      (delete-process (pictl-instance-process instance)))))
+
+(ert-deftest pictl-test-check-response-keeps-the-envelope ()
+  (let ((checked (pictl--check-response
+                  '((type . "response")
+                    (success . t)
+                    (data (id . 99) (type . "event") (success . :json-false))))))
+    (should (equal "response" (alist-get 'type checked)))
+    (should (eq t (alist-get 'success checked)))))
 
 (provide 'pictl-test)
 ;;; pictl-test.el ends here

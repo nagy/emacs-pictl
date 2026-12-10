@@ -2,9 +2,12 @@
 
 ## Purpose
 
-`pictl.el`: Emacs Lisp client for the `pictl` control socket of a running Pi TUI.
-It starts Pi, edits and submits the Pi prompt draft, lists and answers extension dialogs, records
-the events that Pi sends, and prints them as a table.
+`pictl.el`: Emacs Lisp client for a running Pi coding agent, over the `pictl` control socket of
+its TUI and over Pi's own `--mode rpc`.
+It starts Pi, sends a prompt or edits and submits the Pi prompt draft, lists and answers extension
+dialogs, records the events that Pi sends, and prints them as a table.
+Both transports share one envelope, so a command, a hook and the table do not care which one an
+instance speaks.
 One Emacs can drive several Pi sessions: a session is a `pictl-session` struct that logs events and
 holds the instance of the current connection, and every command takes that instance as its first
 argument.
@@ -15,10 +18,10 @@ License: AGPL-3.0-or-later.
 
 - `pictl.el` — transport, JSON protocol, lifecycle, sessions and their event log, reading a
   session file, commands, the event hook, and the session table.
-- `test/pictl-test.el` — ERT suite for socket resolution, request encoding, response dispatch,
-  event hooks, instance and session state, the sequence and map methods, session files, the session
-  table, and the start and stop lifecycle. A pipe process stands in for a transport, and a temporary
-  `.jsonl` file stands in for Pi's log.
+- `test/pictl-test.el` — ERT suite for socket resolution, RPC launch, request encoding, response
+  dispatch, event hooks, instance and session state, the sequence and map methods, session files,
+  the session table, and the start and stop lifecycle. A pipe process stands in for a transport, and
+  a temporary `.jsonl` file stands in for Pi's log.
 - `flake.nix` — `nagy.emacs` config of `github:nagy/common`, which supplies `melpaBuild`, the ERT
   run, the lint gate and the dev shell; plus `checks.default`. It states nothing about the package itself: version, description,
   licence, homepage and maintainers come from the header of `pictl.el`, the socat pin is the
@@ -61,30 +64,50 @@ A value that starts with `/` is a filesystem path and uses `make-network-process
 The Nix build substitutes `pictl-socat-program` with the `pkgs.socat` store path; the
 `;; NIX-EMACS-PROGRAM: pictl-socat-program socat` line above the defcustom is what asks for it.
 
+An RPC instance is a pipe to the command that `pictl-start-rpc` ran: the struct holds the command,
+and `make-process` carries the same filter, sentinel and pending cells as socat does.
+Emacs owns that child, so the transport is also the launcher; `pictl-stop` closes its stdin and
+kills it when it outlives `pictl-stop-grace`.
+
 ### Protocol
 
-One JSON object per line.
-Requests carry `id`, `op`, and operation fields.
-Responses echo `id` and `op` and carry `ok`; an error carries `code` and `message`.
-Events carry `event`: `snapshot`, `dialog.open`, or `dialog.close`.
+One JSON object per line on both transports.
+Requests carry `id`, an operation name, and operation fields; a socket names the operation `op`
+and RPC mode names it `type`.  Socket ids are numbers and RPC ids are strings.
+A reply carries `type` `response`, the operation as `command`, a `success` boolean, and the payload
+under `data`; an error nests `code` and `message` on the socket and is one string in RPC mode.
+Every other line with a string `type` is an event, so `type` `response` is the only test for a reply.
+Socket events are `snapshot`, `dialog.open` and `dialog.close`; RPC events keep Pi's own names.
+`pictl--check-response` splices `data` into the reply, so callers read one flat shape from either.
+
+An RPC extension dialog arrives as `extension_ui_request`; the client records it, logs it as
+`dialog.open`, and answers with `extension_ui_response`, which expects no reply and so never goes
+through `pictl--request`.  Fire-and-forget requests such as `notify` keep their own type and are
+logged only.
 
 ### State
 
 An instance is a `pictl-instance` struct.
 Its socket is named by whoever starts it: the package has no default socket and never reads one
 from the environment, though it binds `PICTL_SOCKET` for the launcher.
-The struct holds the socket, the process the launcher returned, the transport, whether that
-transport has delivered a valid protocol line, the next request id, the unparsed tail, the pending
-request cells, the last response that carried no request id, and the socat diagnostics buffer
-together with the text saved from it.
+The struct holds the socket or RPC label, the protocol, the RPC command, the process the launcher
+returned, the transport, whether that transport has delivered a valid protocol line, the next
+request id, the unparsed tail, the pending request cells, the last response that carried no request
+id, the open RPC dialogs, and the diagnostics buffer together with the text saved from it.
 The only thing kept on a process is the `pictl--instance` property, the back-pointer from the
 transport to its struct; everything else lives in the struct.
 `pictl-instances` returns a copy of the global registry `pictl--instances`, which holds the structs
-that `pictl-start` created. Request ids are per instance and live in the struct, so
+that `pictl-start` and `pictl-start-rpc` created. Request ids are per instance and live in the
+struct, so
 `pictl--instances` is the only global.
 
 `pictl-start` normalizes the socket, refuses one that a registered instance already owns, calls
 `pictl-start-function` inside `with-environment-variables`, and registers the struct.
+`pictl-start-rpc` validates its command list, checks the program is on `exec-path`, and registers
+the command under a label, which defaults to `rpc:<program>`; the label is the instance's identity,
+as the socket value is for `pictl-start`.
+Both go through `pictl--register`, which runs the duplicate check before `make-fields` starts
+anything.
 The transport opens lazily, on the first request, in `pictl--transport`, which keeps it only while
 it lives.
 A transport counts as established only after it delivers a valid protocol line.
@@ -102,16 +125,17 @@ A stale process never changes the current transport's state.
 process and removes the instance.
 
 `pictl--read-instance` picks the target of an interactive command: the only instance without
-prompting, otherwise a prompt over the socket names.
+prompting, otherwise a prompt over the instance keys, which are socket names and RPC labels.
 With none it signals `user-error`, because nothing is discovered and nothing outside is adopted.
 
 ### Sessions and events
 
 A session outlives the transports that reach Pi: the sentinel detaches a dead instance and the log
-stays, and `pictl-start` on the same socket revives the session with a new instance.
-Only `pictl-start` adds to `pictl--sessions`; `pictl-stop` removes from it.
-An event is what the socket delivered, parsed, with the arrival time and the kind that Pi put in its
-`event` field; it is logged before the hooks run, so a hook that prints a table finds the event
+stays, and `pictl-start` on the same socket, or `pictl-start-rpc` with the same label, revives the
+session with a new instance.
+`pictl--register` adds to `pictl--sessions` for both starts; `pictl-stop` removes from it.
+An event is a line a transport delivered, parsed, with the arrival time and the kind that Pi put in
+its `type`; it is logged before the hooks run, so a hook that prints a table finds the event
 that woke it.
 The log is chronological, oldest first, for both a socket and a file, so `seq-elt` counts from the
 top and the table prints in reading order.
@@ -119,7 +143,7 @@ A session carries either a socket or a file, never both: `pictl-session-read` pa
 file Pi wrote into the same struct, one event per line, with the line's `type` as the kind and its
 `timestamp` as the time.
 A file session has no instance and never enters `pictl--sessions`, which stays the list of sessions
-this Emacs started; `pictl-session-key` returns the socket or the truename.
+this Emacs started; `pictl-session-key` returns the socket, the RPC label, or the truename.
 Reading a file is strict: a line that is not a JSON object with a `type` signals `pictl-error` with
 its line number, and the missing file is a `user-error`.
 `pictl-event-limit` bounds the live log only; a file is already bounded by its size.
@@ -146,11 +170,13 @@ nil and the two setters ignore their value.
 `pictl-session--columns` holds the three columns, and `pictl--event-detail` is the only place that
 knows how a kind reads on one line: a message names its role and its text, a dialog names itself,
 and any other kind prints its payload as one line of JSON.
-One buffer per session, named by `pictl-session-key`, so a socket and a file never share one, and
+One buffer per session, named by `pictl-session-key`, so a socket, an RPC label and a file never
+share one, and
 `pictl-session-show` creates or updates the buffer that a second call finds.
-`pictl-session-mode--follow` rides `pictl-event-functions` and reprints the buffer of the session
-that received the event; it runs inside the process filter, so it finds that buffer by name and
-touches nothing else.
+`pictl-session-mode--follow` rides `pictl-event-functions` and schedules the reprint of the session
+that received the event; it runs inside the process filter, so it finds that buffer by name,
+touches nothing else, and `run-at-time` keeps an RPC run's per-delta events from repainting the
+table on every line.
 A file session re-reads its log from `list-mode-refresh-function`, which `g` and `auto-revert-mode`
 call; a live session prints the log that it already collects.
 The bookmark record names the socket or the file, and the arrival time and kind of the row, which
@@ -165,15 +191,15 @@ point to the first row that carries that pair.
 - Keep the full AGPL-3.0-or-later header in every `.el` file.
 - The process filter must never signal: catch parse and hook errors, or one bad line stops the
   connection.
-- Keep one session per socket value: `pictl-start` refuses a socket that a live instance already
-  owns, and revives a session whose instance went away.
+- Keep one session per identity: `pictl-start` refuses a socket and `pictl-start-rpc` refuses a
+  label that a live instance already owns, and both revive a session whose instance went away.
 - Keep the event log chronological, oldest first, and never register a session that
   `pictl-session-read` returned: `pictl--sessions` names the sessions this Emacs started, and
   `pictl-stop` removes from it. A file session has no instance.
 - Keep per-instance state in the struct, never in process properties. The only property on a
   process is `pictl--instance`, the back-pointer to the struct. Release buffers and other
   non-collectable resources in `pictl--sentinel`, which also runs on `delete-process`. The
-  registry `pictl--instances` is a global on purpose: only `pictl-start` adds to it, and every
+  registry `pictl--instances` is a global on purpose: only `pictl--register` adds to it, and every
   entry leaves when its transport dies or `pictl-stop` runs. A failed connect attempt reaps nothing.
 - Kill the launcher in `pictl--sentinel` when an established transport dies: a tracked launcher
   process that outlives the instance would be unreachable from `pictl-instances`. A transport that
@@ -192,6 +218,21 @@ point to the first row that carries that pair.
   its child and cannot hand back a usable process. Accept that the launcher returns nothing.
 - Signal `pictl-error` for an error response, a closed connection, or a timeout. Never return a
   partial response alist.
+- Detect a reply by `type` `response`, never by a stray `id`: RPC's `bash_execution_update` repeats
+  the id of the command that started it and must stay an event.
+- Never send `extension_ui_response` through `pictl--request`: Pi answers it with nothing, so the
+  pending cell would time out. `pictl--rpc-answer` writes the line and logs the close itself.
+- Keep `data` spliced into the reply that `pictl--check-response` returns, so a command reads
+  `(alist-get 'text response)` on either transport.
+- Signal `user-error` for an operation the instance's protocol cannot do: the draft commands need
+  the socket, and `pictl-abort`, `pictl-set-model` and `pictl-set-thinking-level` need RPC.
+- Capture `default-directory` in `pictl-start-rpc` and bind it around the RPC `make-process`: the
+  transport opens on the first request, from whatever buffer issues it, and Pi's working folder
+  must not depend on that.
+- Send stdin EOF in `pictl-stop` before killing an RPC child: Pi asks for it to settle its session,
+  and only a child that outlives the grace period is killed.
+- Validate a label: `pictl-start-rpc` accepts nil or a non-empty string, because the label is the
+  session key that `pictl--read-instance`, the registry and the table buffer name all match.
 - JSON false is `:json-false`; nil encodes as null. Confirm answers and parsed false values use
   `:json-false`.
 - Keep the `;; NIX-EMACS-PROGRAM: pictl-socat-program socat` line directly above that defcustom, and
