@@ -324,10 +324,40 @@ A live table reprints itself when Pi sends an event, so it fills as dialogs open
 A file table reads its file again on =g=, so it follows a session that Pi is still writing.
 
 Every row is the =pictl-event= itself, and the table is a =list-mode= table.
-One buffer per session, so a socket and a file never share one, and point stays on its row across a reprint.
+One buffer per session and view, so a socket and a file never share one, and point stays on its row across a reprint.
+
+=pictl-list-conversation= folds the same log for reading:
+
+#+begin_example
+M-x pictl-list-conversation RET
+#+end_example
+
+One row stands for a lifecycle instead of one row per event: =agent_start= and =agent_end= are one =agent= row, a message's start, streamed updates and end are one =message= row, and a tool execution is one =tool_execution= row.
+The row sits where its start arrived, shows =thinking…= while Pi reasons, then the text as it streams, and takes the final text when =message_end= arrives.
+A lifecycle pairs by its kind and, for a tool execution, by =toolCallId=, so parallel tool calls keep their own rows.
+When =pictl-event-limit= drops a start from a long stream, the first update in the log opens the row again.
+=turn_start= and =turn_end= stay two rows, because a turn is a boundary worth seeing.
+
+A message prints its streamed text while Pi writes it:
+
+#+begin_example
+23:24:30  message  assistant: Hello
+23:24:30  message  assistant: Hello, I will read
+23:24:30  message  assistant: Hello, I will read the file.
+#+end_example
+
+The raw log keeps its own buffer: =pictl-list-events= prints every event as Pi sent it, which is the view to open when a payload does not look as expected.
+=pictl-session-view= returns the folded rows from Lisp, and they are still =pictl-event= objects, so =RET=, sorting, and bookmarks work in both tables:
+
+#+begin_src emacs-lisp
+(seq-map #'pictl-event-kind (pictl-session-view session))
+;; => ("agent" "turn_start" "message" "tool_execution" "turn_end" ...)
+#+end_src
+
+A session file holds one entry per message and no lifecycle events, so its table already reads like the folded view; =pictl-list-session-file= prints the rows as they are.
 
 =C-x r m= stores a bookmark.
-The record names the socket or the file and the row, so =C-x r b= returns to the same table and the same line.
+The record names the socket or the file, the view and the row, so =C-x r b= returns to the same table and the same line.
 A live session has to run again before its bookmark jumps; a file is read again, so its bookmark works after a restart.
 
 * Library and protocol

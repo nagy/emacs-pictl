@@ -20,10 +20,10 @@
 
 ;; ERT tests for the transport-independent helpers: socket resolution,
 ;; request encoding, response and event dispatch, instance state, the
-;; session and event structures, session files, the session table, and
-;; the start and stop lifecycle.  A pipe process stands in for a
-;; transport, and session files are temporary files, so no Pi, socat or
-;; network is involved.
+;; session and event structures, session files, the collapsed view, the
+;; session table, and the start and stop lifecycle.  A pipe process
+;; stands in for a transport, and session files are temporary files, so
+;; no Pi, socat or network is involved.
 
 ;;; Code:
 
@@ -933,6 +933,220 @@ The caller deletes the file."
     (should (equal "bashExecution" (pictl-message-role message)))
     (should (equal "ls\na\nb\n" (pictl-message-text message)))))
 
+;;; Collapsed view
+
+(defun pictl-test-events (&rest payloads)
+  "Return events for PAYLOADS, one second apart, oldest first."
+  (let ((time 1.0))
+    (mapcar (lambda (payload)
+              (prog1 (pictl--make-event :kind (alist-get 'type payload)
+                                        :time time
+                                        :payload payload)
+                (setq time (+ time 1.0))))
+            payloads)))
+
+(defconst pictl-test-run-events
+  (pictl-test-events
+   '((type . "agent_start"))
+   '((type . "turn_start"))
+   '((type . "message_start")
+     (message (role . "assistant") (content . ())))
+   '((type . "message_update")
+     (assistantMessageEvent (type . "text_delta") (delta . "Hel")))
+   '((type . "message_update")
+     (assistantMessageEvent (type . "text_delta") (delta . "lo")))
+   '((type . "message_end")
+     (message (role . "assistant")
+              (content . (((type . "text") (text . "Hello there"))))))
+   '((type . "tool_execution_start")
+     (toolCallId . "c1") (toolName . "bash") (args (command . "ls")))
+   '((type . "tool_execution_end")
+     (toolCallId . "c1") (toolName . "bash")
+     (result (content)) (isError . :json-false))
+   '((type . "turn_end")
+     (message (role . "assistant") (content . "Hello"))
+     (toolResults (one)))
+   '((type . "agent_end")
+     (messages ((role . "assistant")))
+     (willRetry . :json-false))
+   '((type . "agent_settled") (aborted . :json-false)))
+  "One folded run: an agent, a turn, a streamed message and a tool call.")
+
+(ert-deftest pictl-test-session-view-folds-a-lifecycle ()
+  (let* ((session (pictl--make-session :socket "test"
+                                       :events pictl-test-run-events))
+         (rows (pictl-session-view session)))
+    (should (equal '("agent" "turn_start" "message" "tool_execution"
+                     "turn_end" "agent_settled")
+                   (seq-map #'pictl-event-kind rows)))
+    (should (equal "1 message" (pictl--event-detail (nth 0 rows))))
+    ;; The end payload wins over the text streamed by the updates.
+    (should (equal "assistant: Hello there"
+                   (pictl--event-detail (nth 2 rows))))
+    (should (equal "bash: done" (pictl--event-detail (nth 3 rows))))
+    (should (equal "1 tool result" (pictl--event-detail (nth 4 rows))))
+    ;; The row keeps the start's time and the start as its table key.
+    (should (= 3.0 (pictl-event-time (nth 2 rows))))
+    (should (eq (nth 2 pictl-test-run-events) (pictl-event-key (nth 2 rows))))
+    (should (eq (nth 2 pictl-test-run-events)
+                (list-row-key (nth 2 rows))))))
+
+(ert-deftest pictl-test-session-view-streams-a-message ()
+  (let* ((events (pictl-test-events
+                  '((type . "message_start")
+                    (message (role . "assistant") (content . ())))
+                  '((type . "message_update")
+                    (assistantMessageEvent (type . "text_delta")
+                                           (delta . "Hel")))
+                  '((type . "message_update")
+                    (assistantMessageEvent (type . "text_delta")
+                                           (delta . "lo")))))
+         (rows (pictl-session-view (pictl--make-session :socket "test"
+                                                        :events events))))
+    (should (= 1 (length rows)))
+    (should (equal "message" (pictl-event-kind (car rows))))
+    (should (equal "assistant: Hello" (pictl--event-detail (car rows))))
+    (should (= 1.0 (pictl-event-time (car rows))))))
+
+(ert-deftest pictl-test-session-view-pairs-parallel-tools ()
+  (let* ((events (pictl-test-events
+                  '((type . "tool_execution_start")
+                    (toolCallId . "c1") (toolName . "bash"))
+                  '((type . "tool_execution_start")
+                    (toolCallId . "c2") (toolName . "read"))
+                  '((type . "tool_execution_end")
+                    (toolCallId . "c2") (toolName . "read")
+                    (result (content)) (isError . :json-false))
+                  '((type . "tool_execution_end")
+                    (toolCallId . "c1") (toolName . "bash")
+                    (result (content)) (isError . :json-false))))
+         (rows (pictl-session-view (pictl--make-session :socket "test"
+                                                        :events events))))
+    (should (equal '("tool_execution" "tool_execution")
+                   (seq-map #'pictl-event-kind rows)))
+    (should (equal "bash: done" (pictl--event-detail (nth 0 rows))))
+    (should (equal "read: done" (pictl--event-detail (nth 1 rows))))
+    (should (= 1.0 (pictl-event-time (nth 0 rows))))
+    (should (= 2.0 (pictl-event-time (nth 1 rows))))))
+
+(ert-deftest pictl-test-session-view-keeps-a-lone-event ()
+  (let* ((events (pictl-test-events
+                  '((type . "bash_execution_update") (id . 7) (output . "x"))))
+         (rows (pictl-session-view (pictl--make-session :socket "test"
+                                                        :events events))))
+    (should (eq (car events) (car rows)))
+    (should (equal "bash_execution_update"
+                   (pictl-event-kind (car rows))))))
+
+(ert-deftest pictl-test-session-view-keeps-an-open-group ()
+  (let* ((events (pictl-test-events '((type . "agent_start"))))
+         (rows (pictl-session-view (pictl--make-session :socket "test"
+                                                        :events events))))
+    (should (equal '("agent") (seq-map #'pictl-event-kind rows)))
+    (should (equal "running" (pictl--event-detail (car rows))))))
+
+(ert-deftest pictl-test-session-view-rebuilds-a-message-without-its-start ()
+  (let* ((events (pictl-test-events
+                  '((type . "message_update")
+                    (assistantMessageEvent (type . "text_delta")
+                                           (delta . "lo")))
+                  '((type . "message_update")
+                    (assistantMessageEvent (type . "text_delta")
+                                           (delta . " there")))
+                  '((type . "message_end")
+                    (message (role . "assistant")
+                             (content . (((type . "text")
+                                          (text . "Hello there"))))))))
+         (session (pictl--make-session :socket "test" :events events))
+         (rows (pictl-session-view session)))
+    ;; Without the fallback these are three rows: two updates and an end.
+    (should (= 1 (length rows)))
+    (should (equal "assistant: Hello there" (pictl--event-detail (car rows))))
+    (should (= 1.0 (pictl-event-time (car rows))))))
+
+(ert-deftest pictl-test-session-view-recovers-from-the-event-limit ()
+  (pictl-test-with-instance
+    (let ((session (pictl--make-session :socket "test"))
+          (pictl-event-limit 3))
+      (setf (pictl-instance-session instance) session)
+      (pictl--run-event
+       instance
+       '((type . "message_start")
+         (message (role . "assistant") (content . ()))))
+      (dotimes (_ 3)
+        (pictl--run-event
+         instance
+         '((type . "message_update")
+           (assistantMessageEvent (type . "text_delta")
+                                  (delta . "x")))))
+      (pictl--run-event
+       instance
+       '((type . "message_end")
+         (message (role . "assistant")
+                  (content . (((type . "text") (text . "done")))))))
+      (should (equal '("message_update" "message_update" "message_end")
+                     (seq-map #'pictl-event-kind session)))
+      (let ((rows (pictl-session-view session)))
+        (should (= 1 (length rows)))
+        (should (equal "assistant: done"
+                       (pictl--event-detail (car rows))))))))
+
+(ert-deftest pictl-test-session-view-keeps-an-unpaired-update ()
+  (let* ((events (pictl-test-events
+                  '((type . "bash_execution_update") (id . 7) (delta . "a"))
+                  '((type . "bash_execution_update") (id . 7) (delta . "b"))))
+         (rows (pictl-session-view (pictl--make-session :socket "test"
+                                                        :events events))))
+    (should (= 2 (length rows)))
+    (should (equal '("bash_execution_update" "bash_execution_update")
+                   (seq-map #'pictl-event-kind rows)))))
+
+(ert-deftest pictl-test-session-view-keeps-a-retry-start ()
+  (let* ((events (pictl-test-events
+                  '((type . "summarization_retry_attempt_start")
+                    (source . "compaction"))
+                  '((type . "summarization_retry_finished"))))
+         (rows (pictl-session-view (pictl--make-session :socket "test"
+                                                        :events events))))
+    (should (equal '("summarization_retry_attempt_start"
+                     "summarization_retry_finished")
+                   (seq-map #'pictl-event-kind rows)))))
+
+(ert-deftest pictl-test-session-view-shows-thinking ()
+  (let* ((thinking (pictl-test-events
+                    '((type . "message_start")
+                      (message (role . "assistant") (content . ())))
+                    '((type . "message_update")
+                      (assistantMessageEvent (type . "thinking_delta")
+                                             (delta . "hmm")))))
+         (text (pictl-test-events
+                '((type . "message_start")
+                  (message (role . "assistant") (content . ())))
+                '((type . "message_update")
+                  (assistantMessageEvent (type . "thinking_delta")
+                                         (delta . "hmm")))
+                '((type . "message_update")
+                  (assistantMessageEvent (type . "text_delta")
+                                         (delta . "Hi"))))))
+    (should (equal "assistant: thinking…"
+                   (pictl--event-detail
+                    (car (pictl-session-view
+                          (pictl--make-session :socket "test"
+                                               :events thinking))))))
+    (should (equal "assistant: Hi"
+                   (pictl--event-detail
+                    (car (pictl-session-view
+                          (pictl--make-session :socket "test"
+                                               :events text))))))))
+
+(ert-deftest pictl-test-session-view-does-not-change-a-file ()
+  (let ((file (pictl-test-jsonl-file pictl-test-jsonl)))
+    (unwind-protect
+        (let ((session (pictl-session-read file)))
+          (should (equal (pictl-session-events session)
+                         (pictl-session-view session))))
+      (delete-file file))))
+
 (ert-deftest pictl-test-session-key-names-a-socket ()
   (should (equal "main" (pictl-session-key
                           (pictl--make-session :socket "main"))))
@@ -1010,6 +1224,62 @@ buffer restored afterwards, whether BODY fails or not."
       (should (equal "#7 select — pick"
                      (pictl--event-detail (car list-mode-rows)))))))
 
+(ert-deftest pictl-test-session-conversation-buffer ()
+  (let* ((session (pictl--make-session :socket "folded"
+                                       :events pictl-test-run-events))
+         (raw (pictl-session-show session))
+         (folded (pictl-session-show session 'conversation)))
+    (unwind-protect
+        (progn
+          (should-not (eq raw folded))
+          (should (equal "*pictl-session folded*" (buffer-name raw)))
+          (should (equal "*pictl-conversation folded*"
+                         (buffer-name folded)))
+          (with-current-buffer raw
+            (should-not pictl-session-mode--view)
+            (should (equal pictl-test-run-events list-mode-rows)))
+          (with-current-buffer folded
+            (should (derived-mode-p 'pictl-session-mode))
+            (should (eq 'conversation pictl-session-mode--view))
+            (should (equal (seq-map #'pictl-event-kind
+                                    (pictl-session-view session))
+                           (seq-map #'pictl-event-kind list-mode-rows)))))
+      (when (buffer-live-p raw)
+        (kill-buffer raw))
+      (when (buffer-live-p folded)
+        (kill-buffer folded)))))
+
+(ert-deftest pictl-test-conversation-follows-a-live-session ()
+  (let* ((session (pictl--make-session :socket "conversation-follow"))
+         (instance (pictl--make-instance :socket "conversation-follow"
+                                         :session session))
+         (raw (pictl-session-show session))
+         (folded (pictl-session-show session 'conversation)))
+    (unwind-protect
+        (progn
+          (pictl--run-event
+           instance
+           '((type . "message_start")
+             (message (role . "user") (content . "hi"))))
+          (sleep-for 0.15)
+          (with-current-buffer raw
+            (should (= 1 (length list-mode-rows)))
+            (should (equal "message_start"
+                           (pictl-event-kind (car list-mode-rows)))))
+          (with-current-buffer folded
+            (should (= 1 (length list-mode-rows)))
+            (should (equal "message"
+                           (pictl-event-kind (car list-mode-rows))))
+            (should (equal "user: hi"
+                           (pictl--event-detail (car list-mode-rows))))))
+      (kill-buffer raw)
+      (kill-buffer folded))))
+
+(ert-deftest pictl-test-session-show-rejects-an-unknown-view ()
+  (should-error (pictl-session-show (pictl--make-session :socket "test")
+                                    'fancy)
+                :type 'user-error))
+
 (ert-deftest pictl-test-session-table-rereads-a-file ()
   (let ((file (pictl-test-jsonl-file pictl-test-jsonl)))
     (unwind-protect
@@ -1051,6 +1321,26 @@ buffer restored afterwards, whether BODY fails or not."
                                    (pictl-event-time
                                     (list-mode-key-at-point)))))
                 (kill-buffer jumped)))))
+      (delete-file file))))
+
+(ert-deftest pictl-test-conversation-bookmark-keeps-the-view ()
+  (let ((file (pictl-test-jsonl-file pictl-test-jsonl)))
+    (unwind-protect
+        (let* ((session (pictl-session-read file))
+               (buffer (pictl-session-show session 'conversation))
+               (record (with-current-buffer buffer
+                         (bookmark-make-record))))
+          (should (eq 'conversation (alist-get 'view record)))
+          (kill-buffer buffer)
+          (let ((jumped (pictl-session-mode--bookmark-jump record)))
+            (unwind-protect
+                (with-current-buffer jumped
+                  (should (derived-mode-p 'pictl-session-mode))
+                  (should (eq 'conversation pictl-session-mode--view))
+                  (should (equal (pictl-session-mode--buffer-name
+                                  session 'conversation)
+                                 (buffer-name))))
+              (kill-buffer jumped))))
       (delete-file file))))
 
 (ert-deftest pictl-test-session-bookmark-requires-a-running-session ()

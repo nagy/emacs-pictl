@@ -20,7 +20,7 @@ License: AGPL-3.0-or-later.
   session file, commands, the event hook, and the session table.
 - `test/pictl-test.el` — ERT suite for socket resolution, RPC launch, request encoding, response
   dispatch, event hooks, instance and session state, the sequence and map methods, session files,
-  the session table, and the start and stop lifecycle. A pipe process stands in for a transport, and
+  the collapsed view, the session table, and the start and stop lifecycle. A pipe process stands in for a transport, and
   a temporary `.jsonl` file stands in for Pi's log.
 - `flake.nix` — `nagy.emacs` config of `github:nagy/common`, which supplies `melpaBuild`, the ERT
   run, the lint gate and the dev shell; plus `checks.default`. It states nothing about the package itself: version, description,
@@ -159,29 +159,62 @@ and `seq-into`, which is the set that `seq.el` names for a new sequence type; ev
 For a map, `map-do`, `map-elt`, `map-copy` and `mapp` are the ones to define, because `map-keys`,
 `map-values`, `map-pairs`, `map-length`, `map-empty-p`, `map-contains-key` and `map-apply` answer
 through `map-do`.
+An event also carries `key`, the identity that its table row keeps across a reprint; `key` is not a
+map field, and nil makes the event itself the identity.
+
+### Collapsed view
+
+`pictl-list-conversation` prints the log folded and `pictl-list-events` keeps the raw one.
+A view is a pure transformation of a session into a sequence of `pictl-event`: `pictl-session-view`
+folds the log with `seq-do`, and the table methods on `pictl-event` print the result, so no row
+type and no adapter stand between a view and the table.
+An event whose kind ends in `_start`, `_update` or `_end` joins the group of its stem: the start
+opens it, the updates join it, and the end closes it.  A tool execution pairs by `toolCallId`, so
+parallel calls keep their own groups and rows.  `pictl--event-group-exempt` names the stems that
+stay one row per event: `turn`, because its start and its end are boundaries a reader wants to see,
+and `summarization_retry_attempt`, whose start has no `_end`.
+A group row keeps the start event in its `key` slot, which is what `list-row-key` returns, so a
+reprint that follows a streamed update finds the row and keeps point.
+`pictl-event-limit` can drop a start while its stream is still running.  The fold records which
+stems have an end in the log, and the first update of such a stem opens the group again, so a long
+message keeps one row.  An update whose stem has no end, such as `bash_execution_update`, stays a
+row of its own.
+While a group is open, `pictl--event-accumulate` pushes `text_delta` chunks onto a list and notes a
+`thinking_delta`; the row prints the role and the joined text, or `thinking…` before the text
+starts, and the start's own content when it had one.  The end replaces all of that with the
+authoritative payload.  A lifecycle whose end never arrives prints what it has.
+`pictl--event-detail` reads the folded kinds: a message names its role and text, an agent counts its
+messages, a tool execution names the tool and whether it finished or failed, a turn end counts its
+tool results, and an unknown kind falls back to the JSON of its payload.  The turn and agent rules
+apply to the raw table too, so a raw `turn_start` prints no detail and a raw `turn_end` counts its
+tool results; `RET` still shows the full payload.
 
 ### Session table
 
-`pictl-session-mode` derives from `list-mode`, and its rows are the `pictl-event` objects of the
-session itself: `list-mode-set-rows` takes the session, because it is a `seqp`, and the row generics
-are methods on `pictl-event`, so no adapter struct stands between the log and the table.
+`pictl-session-mode` derives from `list-mode`, and its rows are `pictl-event` objects:
+`list-mode-set-rows` takes a session, because it is a `seqp`, or the list that
+`pictl-session-view` returns, and the row generics are methods on `pictl-event`, so no adapter
+struct stands between a view and the table.
 An event is a leaf, so `list-row-expanded`, `list-row-child-rows` and `list-row-expandable-p` answer
 nil and the two setters ignore their value.
 `pictl-session--columns` holds the three columns, and `pictl--event-detail` is the only place that
 knows how a kind reads on one line: a message names its role and its text, a dialog names itself,
-and any other kind prints its payload as one line of JSON.
-One buffer per session, named by `pictl-session-key`, so a socket, an RPC label and a file never
-share one, and
-`pictl-session-show` creates or updates the buffer that a second call finds.
-`pictl-session-mode--follow` rides `pictl-event-functions` and schedules the reprint of the session
-that received the event; it runs inside the process filter, so it finds that buffer by name,
-touches nothing else, and `run-at-time` keeps an RPC run's per-delta events from repainting the
-table on every line.
+an agent, a tool execution and a turn name their state, and any other kind prints its payload as
+one line of JSON.
+One buffer per session and view, named by `pictl-session-key` and the view, so a socket, an RPC
+label and a file never share one, and `pictl-session-show` creates or updates the buffer that a
+second call finds.
+`pictl-session-mode--follow` rides `pictl-event-functions` and schedules the reprint of the
+buffers that received the event; it runs inside the process filter, so it finds each buffer by
+name, touches nothing else, and `run-at-time` keeps an RPC run's per-delta events from repainting
+the table on every line.
 A file session re-reads its log from `list-mode-refresh-function`, which `g` and `auto-revert-mode`
-call; a live session prints the log that it already collects.
-The bookmark record names the socket or the file, and the arrival time and kind of the row, which
-are plain data that the bookmark file can print and read; a jump finds the session again and moves
-point to the first row that carries that pair.
+call; a live session prints the log that it already collects.  A file holds one entry per message
+and no lifecycle events, so its folded view is the raw rows and `pictl-list-session-file` prints
+them without a view argument.
+The bookmark record names the socket or the file, the view, and the arrival time and kind of the
+row, which are plain data that the bookmark file can print and read; a jump finds the session
+again, opens the same view and moves point to the first row that carries that pair.
 `list-mode` is in no ELPA archive, so the flake input `emacs-list-mode` provides it as
 `packageRequires`, and `lint.extraEval` stubs the archive entry that package-lint insists on.
 
@@ -196,6 +229,15 @@ point to the first row that carries that pair.
 - Keep the event log chronological, oldest first, and never register a session that
   `pictl-session-read` returned: `pictl--sessions` names the sessions this Emacs started, and
   `pictl-stop` removes from it. A file session has no instance.
+- Keep a view a pure transformation of a session into a sequence of `pictl-event`: a folded row may
+  be a new event, but it answers the `pictl-event` row methods, so no adapter type and no second row
+  protocol appears.
+- Keep `pictl-list-events` printing the raw log, one row per event, and `pictl-list-conversation`
+  printing the folded view: the raw log is the debugging view, and folding drops update lines.
+- Keep the start event as the `key` of a folded row and keep `key` out of the event map: a reprint
+  that follows a streamed update finds the row by that key and keeps point.
+- Keep `turn` out of the fold: a turn boundary is what a reader wants to see, so `turn_start` and
+  `turn_end` stay two rows.
 - Keep per-instance state in the struct, never in process properties. The only property on a
   process is `pictl--instance`, the back-pointer to the struct. Release buffers and other
   non-collectable resources in `pictl--sentinel`, which also runs on `delete-process`. The

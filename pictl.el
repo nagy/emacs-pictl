@@ -82,6 +82,9 @@
 ;; and a live table reprints by itself when Pi sends an event.  The table is
 ;; a `list-mode' table, so it keeps its point across a reprint, sorts by a
 ;; column, and a bookmark names the socket or the file together with the row.
+;; `pictl-list-conversation' prints the same log folded: a start, its
+;; updates and its end are one row that updates in place, except a turn,
+;; whose start and end stay apart.  The raw log keeps its own buffer.
 
 ;;; Code:
 
@@ -221,13 +224,17 @@ KIND is the `event' string of the protocol, such as `snapshot' or
 `dialog.open', or the `type' of a line read from a session file, such as
 `message'.  TIME is `float-time' when the line arrived, or the line's
 `timestamp' for a file, which is accurate to the second.  PAYLOAD is the
-parsed alist as Pi sent it.
+parsed alist as Pi sent it.  A folded row that `pictl-session-view'
+builds for an open message carries the role and the text streamed so far
+instead.  KEY is the value that the row of the event keeps across a
+reprint, and nil makes the event itself that value.
 
-An event is a map over those three fields, so `map-elt' reads one field
-by name and `map-keys' names them all."
+An event is a map over the first three fields, so `map-elt' reads one
+field by name and `map-keys' names them all."
   kind
   time
-  payload)
+  payload
+  key)
 
 (cl-defstruct (pictl-session (:constructor pictl--make-session)
                              (:copier nil))
@@ -316,7 +323,8 @@ A session is a sequence over its events, so `seq-do' walks the log and
   "Return a copy of EVENT."
   (pictl--make-event :kind (pictl-event-kind event)
                      :time (pictl-event-time event)
-                     :payload (pictl-event-payload event)))
+                     :payload (pictl-event-payload event)
+                     :key (pictl-event-key event)))
 
 (cl-defmethod map-contains-key ((_event pictl-event) key &optional _testfn)
   "Return non-nil when EVENT has the field KEY."
@@ -475,6 +483,166 @@ session log, or the message alist inside one."
                    "\n"))
      (t ""))))
 
+;;; Collapsed view
+
+(cl-defstruct (pictl--event-group (:constructor pictl--make-event-group)
+                                  (:copier nil))
+  "One row of a collapsed session view.
+An event that starts a lifecycle opens a group, its updates join the
+group, and its end closes it.  STEM is the kind without its `_start',
+`_update' or `_end' suffix, and nil for an event that stands alone.
+START is the event that opened the group and keeps the row's position,
+time and key.  LAST is the latest event of the group.  OPEN is non-nil
+until the group sees its end.  TEXT is the text that an open message
+streamed, newest chunk first, and THINKING is non-nil once it streamed
+reasoning."
+  stem
+  start
+  last
+  open
+  text
+  thinking)
+
+(defconst pictl--event-group-exempt '("turn" "summarization_retry_attempt")
+  "Lifecycle stems that stay one row per event.
+A turn names a boundary that a reader wants to see, so its start and its
+end print as they are.  A summarization retry starts with
+`summarization_retry_attempt_start' and ends with
+`summarization_retry_finished', so folding it would leave the group open
+forever.")
+
+(defun pictl--event-lifecycle (event)
+  "Return the lifecycle of EVENT as a cons of its stem and role.
+The stem is the kind without its `_start', `_update' or `_end' suffix,
+and the role is `start', `update' or `end' as a string.  The answer is
+nil when the kind has no lifecycle, and also when its stem is in
+`pictl--event-group-exempt'."
+  (let ((kind (pictl-event-kind event)))
+    (when (and (stringp kind)
+               (string-match "\\`\\(.+\\)_\\(start\\|update\\|end\\)\\'" kind))
+      (let ((stem (match-string 1 kind)))
+        (unless (member stem pictl--event-group-exempt)
+          (cons stem (match-string 2 kind)))))))
+
+(defun pictl--event-key (event stem)
+  "Return the key that pairs EVENT with an open group of STEM.
+A tool execution carries a `toolCallId', so parallel calls pair one to
+one; every other kind pairs with the open group of its stem."
+  (list stem (alist-get 'toolCallId (pictl-event-payload event))))
+
+(defun pictl--event-accumulate (group event)
+  "Add to GROUP the text that EVENT streamed."
+  (when-let* ((update (alist-get 'assistantMessageEvent
+                                 (pictl-event-payload event))))
+    (pcase (alist-get 'type update)
+      ("text_delta"
+       (push (alist-get 'delta update) (pictl--event-group-text group)))
+      ((or "thinking_start" "thinking_delta")
+       (setf (pictl--event-group-thinking group) t)))))
+
+(defun pictl--event-group-text-string (group)
+  "Return the text that GROUP streamed so far."
+  (apply #'concat (reverse (pictl--event-group-text group))))
+
+(defun pictl--event-group-payload (group)
+  "Return the payload that the row of GROUP prints.
+A closed group prints the payload of its end, which is the authoritative
+one.  An open message prints its role and the text it streamed or already
+carried, and any other open group prints the payload that opened it."
+  (let ((payload (pictl-event-payload (pictl--event-group-start group))))
+    (cond
+     ((not (pictl--event-group-open group))
+      (pictl-event-payload (pictl--event-group-last group)))
+     ((equal "message" (pictl--event-group-stem group))
+      (let* ((streamed (pictl--event-group-text-string group))
+             (text (if (string-empty-p streamed)
+                       (pictl-message-text payload)
+                     streamed))
+             (role (or (pictl-message-role payload) "assistant"))
+             (shown (cond ((not (string-empty-p text)) text)
+                          ((pictl--event-group-thinking group) "thinking…")
+                          (t ""))))
+        (list (cons 'type "message")
+              (cons 'message
+                    (list (cons 'role role)
+                          (cons 'content
+                                (list (list (cons 'type "text")
+                                            (cons 'text shown)))))))))
+     (t payload))))
+
+(defun pictl--event-group-row (group)
+  "Return the event row that GROUP prints."
+  (let* ((start (pictl--event-group-start group))
+         (stem (pictl--event-group-stem group)))
+    (if (null stem)
+        start
+      (pictl--make-event :kind stem
+                         :time (pictl-event-time start)
+                         :payload (pictl--event-group-payload group)
+                         :key start))))
+
+(defun pictl--event-rows (events)
+  "Return EVENTS folded into one row per lifecycle.
+EVENTS is a sequence of `pictl-event', such as a `pictl-session'.  A
+start, the updates that follow it and the end that closes it print as
+one row at the position of the start.  An update whose start scrolled
+out of a capped log opens the group again when its stem has an end in
+the log.  A lifecycle whose end never arrives prints the payload that it
+has.  Every other event, including a `turn', prints as the event
+itself."
+  (let ((groups nil)
+        (open (make-hash-table :test #'equal))
+        (paired (make-hash-table :test #'equal)))
+    ;; A start can go over `pictl-event-limit' while its message is still
+    ;; streaming.  Record which stems have an end in the log, so the first
+    ;; update of such a stem can open the group again.
+    (seq-do (lambda (event)
+              (when-let* ((lifecycle (pictl--event-lifecycle event)))
+                (when (equal (cdr lifecycle) "end")
+                  (puthash (car lifecycle) t paired))))
+            events)
+    (seq-do
+     (lambda (event)
+       (let* ((lifecycle (pictl--event-lifecycle event))
+              (stem (car lifecycle))
+              (role (cdr lifecycle))
+              (key (and stem (pictl--event-key event stem))))
+         (cond
+          ((null stem)
+           (push (pictl--make-event-group :start event :last event) groups))
+          ((equal role "start")
+           (let ((group (pictl--make-event-group
+                         :stem stem :start event :last event :open t)))
+             (puthash key group open)
+             (push group groups)))
+          ((gethash key open)
+           (let ((group (gethash key open)))
+             (setf (pictl--event-group-last group) event)
+             (pictl--event-accumulate group event)
+             (when (equal role "end")
+               (setf (pictl--event-group-open group) nil)
+               (remhash key open))))
+          ((and (equal role "update") (gethash stem paired))
+           (let ((group (pictl--make-event-group
+                         :stem stem :start event :last event :open t)))
+             (puthash key group open)
+             (pictl--event-accumulate group event)
+             (push group groups)))
+          (t
+           (push (pictl--make-event-group :start event :last event)
+                 groups)))))
+     events)
+    (mapcar #'pictl--event-group-row (nreverse groups))))
+
+(defun pictl-session-view (session)
+  "Return SESSION as one row per lifecycle.
+A `*_start' event, the updates that follow it and its `*_end' collapse
+into the row of the start, which a table updates while Pi streams.  A
+tool execution pairs by `toolCallId', so parallel calls keep their own
+rows.  `turn' keeps its start and end as two rows, and every other event
+stays a row of its own."
+  (pictl--event-rows session))
+
 ;;; Session table
 
 (defconst pictl-session--columns
@@ -488,6 +656,11 @@ leave.")
 
 (defvar-local pictl-session-mode--session nil
   "The `pictl-session' that the current session table prints.")
+
+(defvar-local pictl-session-mode--view nil
+  "View that the current session table prints.
+nil prints every event of the log, and `conversation' prints one row per
+lifecycle, as `pictl-session-view' folds it.")
 
 (defvar-local pictl-session-mode--refresh-timer nil
   "Pending reprint of the current table buffer, or nil.")
@@ -521,6 +694,27 @@ rather than hides when it does not know the shape."
                (and (consp dialog)
                     (alist-get 'id dialog)
                     (pictl--dialog-label dialog))))
+            ("agent"
+             (if (assoc 'messages payload)
+                 (let ((count (length (alist-get 'messages payload))))
+                   (format "%d message%s" count (if (= count 1) "" "s")))
+               "running"))
+            ("tool_execution"
+             (when-let* ((name (alist-get 'toolName payload)))
+               (let ((failure (alist-get 'isError payload)))
+                 (cond ((and failure (not (eq :json-false failure)))
+                        (format "%s: error" name))
+                       ((assoc 'result payload)
+                        (format "%s: done" name))
+                       (t name)))))
+            ("turn_end"
+             (let ((results (alist-get 'toolResults payload)))
+               (if (consp results)
+                   (let ((count (length results)))
+                     (format "%d tool result%s" count
+                             (if (= count 1) "" "s")))
+                 "")))
+            ("turn_start" "")
             (_ nil))))
     (truncate-string-to-width
      (or detail (and payload (pictl--one-line (json-encode payload))) "")
@@ -532,8 +726,10 @@ rather than hides when it does not know the shape."
 ;; own answers the whole protocol, and the table prints the events of a
 ;; session as they are, with no adapter row around them.
 (cl-defmethod list-row-key ((event pictl-event))
-  "Return EVENT, which is unique in the log that it came from."
-  event)
+  "Return the identity that the row of EVENT keeps across a reprint.
+That is KEY when the row stands for a lifecycle, and the event itself
+otherwise."
+  (or (pictl-event-key event) event))
 
 (cl-defmethod list-row-cells ((event pictl-event) _columns)
   "Return the cells of the event row EVENT."
@@ -594,9 +790,20 @@ metadata, and every other kind gives the payload as pretty JSON."
   "Show the payload of EVENT."
   (pictl-event-show event))
 
-(defun pictl-session-mode--buffer-name (session)
-  "Return the name of the table buffer of SESSION."
-  (format "*pictl-session %s*" (pictl-session-key session)))
+(defconst pictl-session-mode--views '(nil conversation)
+  "Views that a session table prints.")
+
+(defun pictl-session-mode--buffer-name (session &optional view)
+  "Return the name of the table buffer of SESSION for VIEW."
+  (format "*pictl-%s %s*"
+          (if (eq view 'conversation) "conversation" "session")
+          (pictl-session-key session)))
+
+(defun pictl-session-mode--rows (session)
+  "Return the rows that the current table prints for SESSION."
+  (if (eq pictl-session-mode--view 'conversation)
+      (pictl-session-view session)
+    session))
 
 (defun pictl-session-mode--refresh ()
   "Read the session of the current table again and print it.
@@ -607,28 +814,31 @@ that it already collects: the events arrive through the process filter."
     (when (pictl-session-file session)
       (setq session (pictl-session-read (pictl-session-file session)))
       (setq-local pictl-session-mode--session session))
-    (list-mode-set-rows session)))
+    (list-mode-set-rows (pictl-session-mode--rows session))))
 
 (defun pictl-session-mode--follow (event)
-  "Schedule a reprint of the session table that EVENT belongs to.
+  "Schedule a reprint of the session tables that EVENT belongs to.
 Runs from `pictl-event-functions' inside the process filter, so it only
 schedules one: an RPC run sends an event per text delta, and repainting
 every row on each of them would stall Emacs.  A session that no buffer
-prints costs a buffer lookup.  The event is already in the log when the
-hook runs."
+prints costs a buffer lookup per view.  The event is already in the log
+when the hook runs."
   (let ((instance (alist-get 'pictl-instance event)))
     (when (pictl-instance-p instance)
-      (when-let* ((session (pictl-instance-session instance))
-                  (buffer (get-buffer
-                           (pictl-session-mode--buffer-name session))))
-        (with-current-buffer buffer
-          (when (and (derived-mode-p 'pictl-session-mode)
-                     (eq pictl-session-mode--session session)
-                     (not (timerp pictl-session-mode--refresh-timer)))
-            (setq pictl-session-mode--refresh-timer
-                  (run-at-time 0.1 nil
-                               #'pictl-session-mode--refresh-deferred
-                               buffer))))))))
+      (when-let* ((session (pictl-instance-session instance)))
+        (dolist (view pictl-session-mode--views)
+          (when-let* ((buffer (get-buffer
+                               (pictl-session-mode--buffer-name
+                                session view))))
+            (with-current-buffer buffer
+              (when (and (derived-mode-p 'pictl-session-mode)
+                         (eq pictl-session-mode--session session)
+                         (eq pictl-session-mode--view view)
+                         (not (timerp pictl-session-mode--refresh-timer)))
+                (setq pictl-session-mode--refresh-timer
+                      (run-at-time 0.1 nil
+                                   #'pictl-session-mode--refresh-deferred
+                                   buffer))))))))))
 
 (defun pictl-session-mode--refresh-deferred (buffer)
   "Reprint the session table in BUFFER after a short delay."
@@ -637,7 +847,8 @@ hook runs."
       (setq pictl-session-mode--refresh-timer nil)
       (when (and (derived-mode-p 'pictl-session-mode)
                  pictl-session-mode--session)
-        (list-mode-set-rows pictl-session-mode--session)))))
+        (list-mode-set-rows
+         (pictl-session-mode--rows pictl-session-mode--session))))))
 
 (defun pictl-session-mode--goto-event (key)
   "Move point to the row of the event that KEY names.
@@ -667,7 +878,8 @@ kind of the row, so that a jump returns to the line."
      (list (format "pictl %s" (pictl-session-key session))
            (cons 'handler #'pictl-session-mode--bookmark-jump)
            (cons 'session (pictl-session-key session))
-           (cons 'file (pictl-session-file session)))
+           (cons 'file (pictl-session-file session))
+           (cons 'view pictl-session-mode--view))
      (when (pictl-event-p event)
        (list (cons 'event (cons (pictl-event-time event)
                                 (pictl-event-kind event))))))))
@@ -684,7 +896,7 @@ file is read again."
                                     (equal (pictl-session-key session) key))
                                   (pictl-sessions))
                         (user-error "Pictl: %s is not running" key))))
-         (buffer (pictl-session-show session)))
+         (buffer (pictl-session-show session (alist-get 'view record))))
     (when-let* ((event (alist-get 'event record)))
       (with-current-buffer buffer
         (pictl-session-mode--goto-event event)))
@@ -696,8 +908,9 @@ file is read again."
 Every row is a `pictl-event', printed in the order of the log, oldest
 first, and the log is one session's, whether live or read from a file.
 `RET' shows the payload of the row at point, `g' reads the log again,
-and `C-x r m' stores a bookmark that names the socket or the file with
-the row.  `pictl-list-events' shows a running session and
+and `C-x r m' stores a bookmark that names the socket or the file, the
+view and the row.  `pictl-list-events' shows the raw log of a running
+session, `pictl-list-conversation' shows it folded, and
 `pictl-list-session-file' shows a recorded one."
   :interactive nil
   (setq-local list-mode-columns (copy-tree pictl-session--columns t))
@@ -706,21 +919,26 @@ the row.  `pictl-list-events' shows a running session and
               #'pictl-session-mode--bookmark-record)
   (list-mode-init))
 
-(defun pictl-session-show (session)
+(defun pictl-session-show (session &optional view)
   "Show SESSION as a table and return its buffer.
-One buffer per session, so a socket and a file keep their own, and a
-second call prints in the buffer that the first one made.  A live
-session reprints by itself when Pi sends an event."
+VIEW is nil for the raw log, or `conversation' for one row per lifecycle.
+One buffer per session and view, so a socket and a file keep their own
+and the two views of one session never share one; a second call prints
+in the buffer that the first one made.  A live session reprints by
+itself when Pi sends an event."
   (unless (pictl-session-p session)
     (user-error "Pictl: no session given"))
+  (unless (memq view pictl-session-mode--views)
+    (user-error "Pictl: unknown view %S" view))
   (add-hook 'pictl-event-functions #'pictl-session-mode--follow)
   (let ((buffer (get-buffer-create
-                 (pictl-session-mode--buffer-name session))))
+                 (pictl-session-mode--buffer-name session view))))
     (with-current-buffer buffer
       (unless (derived-mode-p 'pictl-session-mode)
         (pictl-session-mode))
-      (setq-local pictl-session-mode--session session)
-      (list-mode-set-rows session))
+      (setq-local pictl-session-mode--session session
+                  pictl-session-mode--view view)
+      (list-mode-set-rows (pictl-session-mode--rows session)))
     (pop-to-buffer buffer)
     buffer))
 
@@ -741,15 +959,28 @@ discovers no session and adopts none."
 ;;;###autoload
 (defun pictl-list-events ()
   "Show the event table of a running Pi session.
-A session whose connection died still answers, because its log outlives
-the transport that filled it."
+Every event is one row, in the order that Pi sent them; a session whose
+connection died still answers, because its log outlives the transport
+that filled it.  `pictl-list-conversation' shows the same log folded."
   (interactive)
   (pictl-session-show (pictl--read-session)))
 
 ;;;###autoload
+(defun pictl-list-conversation ()
+  "Show the folded conversation of a running Pi session.
+A message, a tool execution and an agent run print as one row, which the
+table updates while Pi streams, instead of one row for each start, update
+and end.  A turn keeps its start and end.  `pictl-list-events' prints the
+same log uncollapsed."
+  (interactive)
+  (pictl-session-show (pictl--read-session) 'conversation))
+
+;;;###autoload
 (defun pictl-list-session-file (file)
   "Show the events of the Pi session logged in FILE.
-The table has no instance: the log is read, not connected."
+The table has no instance: the log is read, not connected.  A file
+holds one entry per message, with no lifecycle events, so the folded
+view adds nothing to it and this command prints the rows as they are."
   (interactive "fSession file: ")
   (pictl-session-show (pictl-session-read file)))
 
