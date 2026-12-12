@@ -37,7 +37,12 @@
       systems = [ "x86_64-linux" ];
 
       perSystem =
-        { config, system, ... }:
+        {
+          config,
+          pkgs,
+          system,
+          ...
+        }:
         {
           nagy.emacs = {
             enable = true;
@@ -47,6 +52,15 @@
             # has to be on the load path of the build, the ERT run and the
             # lint gate.
             packageRequires = [ inputs.emacs-list-mode.packages.${system}.default ];
+
+            # `RET' opens a JSON payload in `json-ts-mode', which needs the
+            # tree-sitter JSON grammar.  The Emacs wrapper links a grammar's
+            # `lib' and puts it on `treesit-extra-load-path', so the ERT run
+            # and the dev shell find it; a user installs the grammar beside
+            # this package the same way.
+            buildRequires = [
+              (pkgs.emacsPackages.treesit-grammars.with-grammars (grammars: [ grammars.tree-sitter-json ]))
+            ];
 
             # list-mode is not in any archive that the lint gate can read, so
             # package-lint calls the header's dependency uninstallable until

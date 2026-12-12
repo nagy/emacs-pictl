@@ -1358,11 +1358,17 @@ buffer restored afterwards, whether BODY fails or not."
         (progn
           (pictl-event-show (seq-elt session 4))
           (with-current-buffer "*pictl-event*"
-            (should (string-match-p "message" (buffer-string)))
+            (should (derived-mode-p 'special-mode))
+            (should buffer-read-only)
+            (should (string-match-p "message" header-line-format))
             (should (string-match-p "hello\nbye" (buffer-string)))
             (kill-buffer))
           (pictl-event-show (seq-elt session 0))
           (with-current-buffer "*pictl-event*"
+            (should (eq major-mode 'json-ts-mode))
+            (should buffer-read-only)
+            (should (eq #'quit-window (keymap-lookup nil "q")))
+            (should (string-match-p "session" header-line-format))
             (should (string-match-p "\"id\": \"01a2\"" (buffer-string)))
             (kill-buffer)))
       (delete-file file))))

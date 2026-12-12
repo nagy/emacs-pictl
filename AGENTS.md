@@ -27,7 +27,9 @@ License: AGPL-3.0-or-later.
   licence, homepage and maintainers come from the header of `pictl.el`, the socat pin is the
   `;; NIX-EMACS-PROGRAM:` annotation next to its defcustom, and the long prose is the file's
   Commentary. The `emacs-list-mode` input supplies the one Elisp dependency, as `packageRequires`,
-  and `lint.extraEval` stubs the archive entry that package-lint wants for it.
+  and `lint.extraEval` stubs the archive entry that package-lint wants for it. The tree-sitter JSON
+  grammar that `json-ts-mode` needs is a `buildRequires`, so the ERT run and the dev shell find it
+  on `treesit-extra-load-path`; a user installs the grammar beside the package.
 - `README.org` — user documentation.
 
 ## Build and test
@@ -38,11 +40,12 @@ License: AGPL-3.0-or-later.
 - `nix flake check` — the gate. Run it before you finish.
 - `nix build` — the package only; `melpaBuild` runs the ERT suite.
 - `nix fmt` — treefmt and nixfmt. Never run the formatters standalone.
-- `nix develop` — Emacs, socat, and treefmt for interactive testing. socat is on `PATH` because of
-  the annotation, not because of an `extraPackages` entry.
+- `nix develop` — Emacs with the JSON grammar on `treesit-extra-load-path`, socat, and treefmt for
+  interactive testing. socat is on `PATH` because of the annotation, not because of an
+  `extraPackages` entry.
 - Ad-hoc suite: `emacs --batch -L . -L test -L ../emacs-list-mode -l test/pictl-test.el -f
   ert-run-tests-batch-and-exit`, with `github:nagy/emacs-list-mode` checked out beside this
-  repository.
+  repository, inside `nix develop` so `json-ts-mode` finds its grammar.
 
 ## Architecture
 
@@ -204,6 +207,10 @@ one line of JSON.
 One buffer per session and view, named by `pictl-session-key` and the view, so a socket, an RPC
 label and a file never share one, and `pictl-session-show` creates or updates the buffer that a
 second call finds.
+`pictl-event-show`, the `RET` of a row, prints one event in `*pictl-event*`: a message gives its
+text in `special-mode`, and every other kind gives pretty JSON in `json-ts-mode`, which needs the
+tree-sitter JSON grammar.  The time and the kind sit in the header line, because the tree-sitter
+parser would read an in-buffer header as an error; the buffer is read-only and `q` quits it.
 `pictl-session-mode--follow` rides `pictl-event-functions` and schedules the reprint of the
 buffers that received the event; it runs inside the process filter, so it finds each buffer by
 name, touches nothing else, and `run-at-time` keeps an RPC run's per-delta events from repainting

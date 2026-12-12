@@ -317,7 +317,9 @@ M-x pictl-list-session-file RET ~/.pi/agent/sessions/<session>.jsonl RET
 #+end_example
 
 Each row is one event, oldest first.
-=RET= shows the payload of the row at point: the text of a message, or the JSON that Pi sent.
+=RET= shows the payload of the row at point in a buffer of its own: the text of a message, or the JSON that Pi sent.
+The JSON opens in =json-ts-mode=, which needs the tree-sitter JSON grammar; =M-x treesit-install-language-grammar RET json RET= installs it.
+The arrival time and the kind of the event sit in the header line, and the buffer is read-only; =q= quits it.
 =g= reads the log again, =S= sorts by the column at point, and ={= and =}= narrow and widen the column.
 
 A live table reprints itself when Pi sends an event, so it fills as dialogs open and close.

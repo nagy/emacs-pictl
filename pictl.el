@@ -757,33 +757,40 @@ otherwise."
   "Return nil, because an event has no child rows."
   nil)
 
-(defun pictl--event-show-text (event)
-  "Return the text that describes the payload of EVENT.
-A `message' gives its text, which is what the log holds beside its
-metadata, and every other kind gives the payload as pretty JSON."
-  (let ((text (and (equal "message" (pictl-event-kind event))
-                   (pictl-message-text (pictl-event-payload event)))))
-    (cond
-     ((and text (not (string-empty-p text))) text)
-     (t (with-temp-buffer
-          (insert (json-encode (pictl-event-payload event)))
-          (json-pretty-print (point-min) (point-max))
-          (buffer-string))))))
+(defun pictl--event-json-text (event)
+  "Return the payload of EVENT as pretty-printed JSON."
+  (with-temp-buffer
+    (insert (json-encode (pictl-event-payload event)))
+    (json-pretty-print (point-min) (point-max))
+    (buffer-string)))
 
 (defun pictl-event-show (event)
-  "Show EVENT, with its payload, in a buffer of its own."
+  "Show EVENT, with its payload, in a buffer of its own.
+A message shows its text when it has one, and every other kind shows its
+payload as JSON in `json-ts-mode', which needs the tree-sitter JSON
+grammar.  The arrival time and the kind go in the header line, so the
+body of a JSON buffer is the payload and nothing else."
   (unless (pictl-event-p event)
     (user-error "Pictl: no event given"))
   (with-current-buffer (get-buffer-create "*pictl-event*")
-    (let ((inhibit-read-only t))
+    (let* ((text (and (equal "message" (pictl-event-kind event))
+                      (pictl-message-text (pictl-event-payload event))))
+           (json (null text))
+           (inhibit-read-only t))
       (erase-buffer)
-      (insert (pictl--event-time-text event)
-              "  "
-              (or (pictl-event-kind event) "")
-              "\n\n"
-              (pictl--event-show-text event))
+      (insert (if json (pictl--event-json-text event) text))
+      (if json
+          (json-ts-mode)
+        (special-mode))
+      (when json
+        (use-local-map (copy-keymap (current-local-map)))
+        (keymap-set (current-local-map) "q" #'quit-window)
+        (setq-local buffer-read-only t))
+      (setq header-line-format
+            (concat (pictl--event-time-text event)
+                    "  "
+                    (or (pictl-event-kind event) "")))
       (goto-char (point-min)))
-    (special-mode)
     (display-buffer (current-buffer))))
 
 (cl-defmethod list-row-visit ((event pictl-event))
