@@ -101,6 +101,10 @@
   :group 'tools
   :prefix "pictl-")
 
+;; The annotation below names the program for the Nix build, which replaces
+;; the literal default with the store path of `pkgs.socat'.  Without it the
+;; build finds whatever socat is on PATH at runtime, and a default that the
+;; build cannot read fails evaluation, so keep both as they are.
 ;; NIX-EMACS-PROGRAM: pictl-socat-program socat
 (defcustom pictl-socat-program "socat"
   "Socat executable used to reach an abstract socket.
@@ -259,6 +263,9 @@ A session is a sequence over its events, so `seq-do' walks the log and
   events
   info)
 
+;; These seven methods are the set that `seq.el' names for a new sequence
+;; type.  Every other seq function builds on them, so this is all a
+;; `pictl-session' has to answer.
 (cl-defmethod seqp ((_session pictl-session))
   "Return non-nil, because a session answers the other seq generics."
   t)
@@ -298,8 +305,13 @@ A session is a sequence over its events, so `seq-do' walks the log and
   (seq-into (pictl-session-events session) type))
 
 (defconst pictl-event--fields '(kind time payload)
-  "The fields that a `pictl-event' answers as a map, in order.")
+  "The fields that a `pictl-event' answers as a map, in order.
+KEY is not one of them: it is the identity that the row keeps across a
+reprint, not part of what Pi sent.")
 
+;; `map-keys', `map-values', `map-pairs', `map-length', `map-empty-p' and
+;; `map-apply' answer through `map-do', so a map type defines `mapp',
+;; `map-do', `map-elt' and `map-copy' and gets the rest for free.
 (cl-defmethod mapp ((_event pictl-event))
   "Return non-nil, because an event answers the other map generics."
   t)
@@ -1262,6 +1274,9 @@ The socket nests `code' and `message'; RPC mode sends one string."
                         (t "request failed"))))
     (if code (format "%s (%s)" message code) message)))
 
+;; A stray `id' never marks a reply: RPC's `bash_execution_update' repeats
+;; the id of the command that started it and is still an event, so `type'
+;; `response' is the only test.
 (defun pictl--response-p (parsed)
   "Return non-nil when PARSED is a reply rather than an event."
   (equal "response" (alist-get 'type parsed)))
@@ -1284,7 +1299,10 @@ splice it into the reply so a caller reads one shape from either."
 
 (defun pictl--normalize-socket (value)
   "Return VALUE as an abstract socket name or a filesystem path.
-Signal `user-error' when VALUE is empty or not a plausible socket."
+An abstract name drops one leading `@' and keeps only `[A-Za-z0-9_.-]'.
+A value that starts with `/' is a filesystem path, and that test runs
+before the `@' is stripped, so `@/' stays a name.  Signal `user-error'
+for anything else, including an empty VALUE."
   (when (or (null value) (string-empty-p value))
     (user-error "Pictl: no socket given"))
   (let ((name (if (string-prefix-p "@" value) (substring value 1) value)))
@@ -1326,6 +1344,9 @@ abstract name, because Emacs cannot address the abstract namespace."
         (setq process
               (cond
                (rpc
+                ;; The transport opens on the first request, from whatever
+                ;; buffer issues it, so Pi's working folder comes from the
+                ;; slot that `pictl-start-rpc' filled.
                 (let ((default-directory
                         (or (pictl-instance-directory instance)
                             default-directory)))

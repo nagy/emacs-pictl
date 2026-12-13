@@ -48,6 +48,10 @@
             enable = true;
             src = ./.;
             name = "pictl";
+            # Socat is not listed here: the `;; NIX-EMACS-PROGRAM:' annotation
+            # above its defcustom in pictl.el makes the build substitute the
+            # store path.
+
             # The `Package-Requires' header names list-mode, so the package
             # has to be on the load path of the build, the ERT run and the
             # lint gate.
