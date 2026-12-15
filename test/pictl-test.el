@@ -1382,6 +1382,164 @@ buffer restored afterwards, whether BODY fails or not."
          (pictl--sessions (list session)))
     (should (eq session (pictl--read-session)))))
 
+(ert-deftest pictl-test-read-session-completes-from-the-collection ()
+  (let* ((first (pictl--make-session
+                 :socket "one"
+                 :events (pictl-test-events '((type . "custom")))))
+         (second (pictl--make-session :socket "two"))
+         (pictl--sessions (list first second))
+         (seen nil))
+    (let* ((collection (pictl--session-collection))
+           (entries (cdr (funcall (list-collection-completion-table
+                                   collection)
+                                  "" nil 'metadata))))
+      (should (eq 'pictl-session (alist-get 'category entries)))
+      (let ((annotate (alist-get 'annotation-function entries)))
+        (should (equal "  1 event" (funcall annotate "one")))))
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (&rest arguments)
+                 (let ((prompt (nth 0 arguments))
+                       (table (nth 1 arguments)))
+                   (setq seen (list prompt (funcall table "" nil t)
+                                    (nth 2 arguments)
+                                    (nth 3 arguments)
+                                    (nth 4 arguments)
+                                    (nth 5 arguments))))
+                 "two")))
+      (should (eq second (pictl--read-session))))
+    (should (equal "Session: " (car seen)))
+    (should (equal '("one" "two") (nth 1 seen)))
+    (should (null (nth 2 seen)))
+    (should (null (nth 3 seen)))
+    (should (null (nth 4 seen)))
+    (should (eq 'pictl-session-history (nth 5 seen)))))
+
+(ert-deftest pictl-test-event-collection-labels-and-view ()
+  (let ((session (pictl--make-session :socket "collection"
+                                      :events pictl-test-run-events)))
+    (let* ((collection (pictl--event-collection))
+           (choices (list-collection-choices
+                     collection (list :session session :view nil))))
+      (should (= (length pictl-test-run-events) (length choices)))
+      (should (equal (mapcar #'pictl-event-kind pictl-test-run-events)
+                     (mapcar (lambda (choice)
+                               (pictl-event-kind (cdr choice)))
+                             choices)))
+      (should (= (length choices)
+                 (length (delete-dups (mapcar #'car choices)))))
+      (should (string-prefix-p "1  " (car (car choices)))))
+    (let* ((collection (pictl--event-collection))
+           (choices (list-collection-choices
+                     collection
+                     (list :session session :view 'conversation))))
+      (should (= (length (pictl-session-view session))
+                 (length choices)))
+      (should (string-prefix-p "1  " (car (car choices)))))
+    (should-error (list-collection-choices
+                   (pictl--event-collection) nil)
+                  :type 'user-error)
+    (should-error (list-collection-choices
+                   (pictl--event-collection)
+                   (list :session session :view 'fancy))
+                  :type 'user-error))
+  (let* ((payload '((type . "custom")))
+         (session (pictl--make-session
+                   :socket "duplicates"
+                   :events (list (pictl--make-event
+                                  :kind "custom" :time 1.0
+                                  :payload payload)
+                                 (pictl--make-event
+                                  :kind "custom" :time 1.0
+                                  :payload payload))))
+         (choices (list-collection-choices
+                   (pictl--event-collection)
+                   (list :session session :view nil))))
+    (should (= 2 (length choices)))
+    (should (equal '("1  " "2  ")
+                   (mapcar (lambda (choice)
+                             (substring (car choice) 0 3))
+                           choices)))))
+
+(ert-deftest pictl-test-event-collection-opens-the-session-table ()
+  (let* ((session (pictl--make-session :socket "collection-open"
+                                       :events pictl-test-run-events))
+         (buffer (list-collection-display-list
+                  (pictl--event-collection)
+                  (list :session session :view 'conversation))))
+    (unwind-protect
+        (with-current-buffer buffer
+          (should (derived-mode-p 'pictl-session-mode))
+          (should (eq session pictl-session-mode--session))
+          (should (eq 'conversation pictl-session-mode--view))
+          (should (equal (seq-map #'pictl-event-kind
+                                  (pictl-session-view session))
+                         (seq-map #'pictl-event-kind list-mode-rows))))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer)))))
+
+(ert-deftest pictl-test-display-event-shows-the-chosen-event ()
+  (let* ((session (pictl--make-session
+                   :socket "display-event"
+                   :events (pictl-test-events
+                            '((type . "message")
+                              (message (role . "user")
+                                       (content . "hi"))))))
+         (pictl--sessions (list session))
+         (choices (list-collection-choices
+                   (pictl--event-collection)
+                   (list :session session :view nil)))
+         (seen nil))
+    (unwind-protect
+        (progn
+          (cl-letf (((symbol-function 'completing-read)
+                     (lambda (prompt &rest _arguments)
+                       (setq seen prompt)
+                       (car (car choices)))))
+            (pictl-display-event))
+          (should (equal "Event: " seen))
+          (with-current-buffer "*pictl-event*"
+            (should (derived-mode-p 'special-mode))
+            (should (equal "hi" (buffer-string)))
+            (should (string-match-p "message" header-line-format))))
+      (when (get-buffer "*pictl-event*")
+        (kill-buffer "*pictl-event*")))))
+
+(ert-deftest pictl-test-list-commands-open-through-the-collection ()
+  (let* ((session (pictl--make-session :socket "list-commands"
+                                       :events pictl-test-run-events))
+         (pictl--sessions (list session))
+         (raw nil)
+         (folded nil))
+    (unwind-protect
+        (progn
+          (setq raw (pictl-list-events))
+          (with-current-buffer raw
+            (should (derived-mode-p 'pictl-session-mode))
+            (should-not pictl-session-mode--view)
+            (should (equal pictl-test-run-events list-mode-rows)))
+          (setq folded (pictl-list-conversation))
+          (with-current-buffer folded
+            (should (derived-mode-p 'pictl-session-mode))
+            (should (eq 'conversation pictl-session-mode--view))
+            (should (= (length (pictl-session-view session))
+                       (length list-mode-rows)))))
+      (when (buffer-live-p raw)
+        (kill-buffer raw))
+      (when (buffer-live-p folded)
+        (kill-buffer folded)))))
+
+(ert-deftest pictl-test-list-session-file-opens-the-table ()
+  (let ((file (pictl-test-jsonl-file pictl-test-jsonl)))
+    (unwind-protect
+        (let ((buffer (pictl-list-session-file file)))
+          (unwind-protect
+              (with-current-buffer buffer
+                (should (derived-mode-p 'pictl-session-mode))
+                (should (= 5 (length list-mode-rows))))
+            (when (buffer-live-p buffer)
+              (kill-buffer buffer))))
+      (delete-file file))))
+
 ;;; RPC mode
 
 (defun pictl-test-make-rpc-instance (&optional label)

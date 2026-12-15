@@ -85,6 +85,9 @@
 ;; `pictl-list-conversation' prints the same log folded: a start, its
 ;; updates and its end are one row that updates in place, except a turn,
 ;; whose start and end stay apart.  The raw log keeps its own buffer.
+;; `pictl-display-event' completes over the events of a running session
+;; and shows the payload of one; the prompt and the event table share a
+;; `list-collection' from `list-mode-collection'.
 
 ;;; Code:
 
@@ -92,6 +95,7 @@
 (require 'cl-lib)
 (require 'json)
 (require 'list-mode)
+(require 'list-mode-collection)
 (require 'map)
 (require 'seq)
 (require 'subr-x)
@@ -818,11 +822,16 @@ body of a JSON buffer is the payload and nothing else."
           (if (eq view 'conversation) "conversation" "session")
           (pictl-session-key session)))
 
+(defun pictl--session-rows (session view)
+  "Return the rows of SESSION for VIEW as a list.
+VIEW is nil for the raw log or `conversation' for the folded view."
+  (if (eq view 'conversation)
+      (pictl-session-view session)
+    (pictl-session-events session)))
+
 (defun pictl-session-mode--rows (session)
   "Return the rows that the current table prints for SESSION."
-  (if (eq pictl-session-mode--view 'conversation)
-      (pictl-session-view session)
-    session))
+  (pictl--session-rows session pictl-session-mode--view))
 
 (defun pictl-session-mode--refresh ()
   "Read the session of the current table again and print it.
@@ -961,6 +970,70 @@ itself when Pi sends an event."
     (pop-to-buffer buffer)
     buffer))
 
+(defvar pictl-session-history nil
+  "History of session prompts.")
+
+(defvar pictl-event-history nil
+  "History of event prompts.")
+
+(defun pictl--session-collection ()
+  "Return the `list-collection' of running Pi sessions.
+The rows are `pictl-sessions', labelled by `pictl-session-key' and
+annotated with their event count."
+  (list-collection-create
+   :name 'pictl-session
+   :category 'pictl-session
+   :history 'pictl-session-history
+   :rows (lambda (_context) (pictl-sessions))
+   :label (lambda (session _context)
+            (pictl-session-key session))
+   :annotation (lambda (session _context)
+                 (let ((count (length (pictl-session-events session))))
+                   (format "  %d event%s"
+                           count (if (= count 1) "" "s"))))))
+
+(defun pictl--event-collection ()
+  "Return the `list-collection' of the events of a Pi session.
+The context is a plist with `:session' and `:view'; the view is nil
+for the raw log or `conversation' for the folded view.  Each label
+starts with the position of the row in that view, so two equal
+looking events stay separate candidates.  Visiting a row calls
+`list-row-visit', which shows its payload, and the table opener
+shows the session table for the same context."
+  (let ((positions (make-hash-table :test #'eq)))
+    (list-collection-create
+     :name 'pictl-event
+     :category 'pictl-event
+     :history 'pictl-event-history
+     :rows (lambda (context)
+             (let* ((session (plist-get context :session))
+                    (view (plist-get context :view))
+                    (rows (progn
+                            (unless (pictl-session-p session)
+                              (user-error "Pictl: no session given"))
+                            (unless (memq view pictl-session-mode--views)
+                              (user-error "Pictl: unknown view %S" view))
+                            (pictl--session-rows session view))))
+               (clrhash positions)
+               (cl-loop for row in rows
+                        for index from 1
+                        do (puthash row index positions))
+               rows))
+     :label (lambda (row _context)
+              (let ((parts (list (number-to-string
+                                  (or (gethash row positions) 0))
+                                 (pictl--event-time-text row)
+                                 (or (pictl-event-kind row) "")
+                                 (pictl--event-detail row))))
+                (mapconcat #'identity
+                           (seq-filter (lambda (part)
+                                         (not (string-empty-p part)))
+                                       parts)
+                           "  ")))
+     :open (lambda (context)
+             (pictl-session-show (plist-get context :session)
+                                 (plist-get context :view))))))
+
 (defun pictl--read-session ()
   "Return the running session that an interactive command shows.
 The only session answers without prompting, and several prompt by socket
@@ -970,19 +1043,34 @@ discovers no session and adopts none."
     (cond
      ((null sessions) (user-error "Pictl: no running sessions"))
      ((null (cdr sessions)) (car sessions))
-     (t (let ((choices (mapcar (lambda (session)
-                                 (cons (pictl-session-key session) session))
-                               sessions)))
-          (cdr (assoc (completing-read "Session: " choices nil t) choices)))))))
+     (t (list-collection-read-row (pictl--session-collection)
+                                  "Session: ")))))
+
+;;;###autoload
+(defun pictl-display-event ()
+  "Read one event of a running Pi session and show its payload.
+The session is chosen with `pictl--read-session', then the event with
+completion from its raw log.  `pictl-list-events' opens the table of
+the whole log instead."
+  (interactive)
+  (let ((session (pictl--read-session)))
+    (list-collection-display
+     (pictl--event-collection)
+     "Event: "
+     (list :session session :view nil))))
 
 ;;;###autoload
 (defun pictl-list-events ()
   "Show the event table of a running Pi session.
 Every event is one row, in the order that Pi sent them; a session whose
 connection died still answers, because its log outlives the transport
-that filled it.  `pictl-list-conversation' shows the same log folded."
+that filled it.  `pictl-list-conversation' shows the same log folded,
+and `pictl-display-event' shows one event through completion."
   (interactive)
-  (pictl-session-show (pictl--read-session)))
+  (let ((session (pictl--read-session)))
+    (list-collection-display-list
+     (pictl--event-collection)
+     (list :session session :view nil))))
 
 ;;;###autoload
 (defun pictl-list-conversation ()
@@ -992,7 +1080,10 @@ table updates while Pi streams, instead of one row for each start, update
 and end.  A turn keeps its start and end.  `pictl-list-events' prints the
 same log uncollapsed."
   (interactive)
-  (pictl-session-show (pictl--read-session) 'conversation))
+  (let ((session (pictl--read-session)))
+    (list-collection-display-list
+     (pictl--event-collection)
+     (list :session session :view 'conversation))))
 
 ;;;###autoload
 (defun pictl-list-session-file (file)
@@ -1001,7 +1092,9 @@ The table has no instance: the log is read, not connected.  A file
 holds one entry per message, with no lifecycle events, so the folded
 view adds nothing to it and this command prints the rows as they are."
   (interactive "fSession file: ")
-  (pictl-session-show (pictl-session-read file)))
+  (list-collection-display-list
+   (pictl--event-collection)
+   (list :session (pictl-session-read file) :view nil)))
 
 (defun pictl--register (key make-fields)
   "Register the instance for KEY and return it.

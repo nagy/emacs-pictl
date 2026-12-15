@@ -13,7 +13,7 @@ Use it to send text from any Emacs buffer to Pi without copying and pasting, whi
 - Emacs 31.1 or later.
 - Pi with the =pictl= extension when using the control socket.
   RPC mode needs no extension.
-- [[https://github.com/nagy/emacs-list-mode][list-mode]], which the event table derives from.
+- [[https://github.com/nagy/emacs-list-mode][list-mode]], which the event table and the completion prompt use.
   It is not on any ELPA, so install it from its repository.
 - [[https://www.dest-unreach.org/socat/][socat]] when using an abstract Unix socket.
   The Nix package pins =socat= to its store path.
@@ -327,6 +327,16 @@ A file table reads its file again on =g=, so it follows a session that Pi is sti
 
 Every row is the =pictl-event= itself, and the table is a =list-mode= table.
 One buffer per session and view, so a socket and a file never share one, and point stays on its row across a reprint.
+
+=pictl-display-event= completes over the events of a running session and shows the payload of the chosen one without opening the table:
+
+#+begin_example
+M-x pictl-display-event RET
+#+end_example
+
+Each candidate shows its position, time, kind and detail, and =pictl-event-history= keeps earlier answers when =savehist-mode= is on.
+The prompt and the event table share one =list-collection= from =list-mode-collection=.
+When several sessions run, =pictl-session-history= keeps the session prompt history, and each candidate shows the event count of the session.
 
 =pictl-list-conversation= folds the same log for reading:
 

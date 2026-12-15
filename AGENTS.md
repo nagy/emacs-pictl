@@ -48,7 +48,9 @@ and its log is chronological, oldest first, whether it is live or read from a fi
 ### Presentation
 
 A view folds a session into a sequence of `pictl-event`, and `pictl-session-mode` is a `list-mode`
-table over those rows, so no adapter stands between the log and the table.
+table over those rows, so no adapter stands between the log and the table.  Event completion and
+the table share one `list-collection` from `list-mode-collection`, whose rows come from the same
+view helper and whose opener shows the session table.
 
 ## Rules
 
@@ -88,8 +90,13 @@ table over those rows, so no adapter stands between the log and the table.
 - Keep `pictl-list-events` on the raw log and `pictl-list-conversation` on the folded view, keep
   `turn` out of the fold, and keep the start event as the `key` of a folded row with `key` out of
   the event map: a reprint finds the row by that key.
-- `list-mode` is the only third-party Elisp and `json.el` the only JSON library; do not add another
-  package.
+- Keep event completion and the session tables on one `list-collection`: `pictl-display-event`,
+  `pictl-list-events`, `pictl-list-conversation` and `pictl-list-session-file` share its rows,
+  row visit and table opener.
+- Keep event candidate labels distinct by their position in the view, because equal-looking events
+  can share one session.
+- `list-mode` (including `list-mode-collection`) is the only third-party Elisp and `json.el` the
+  only JSON library; do not add another package.
 
 ## Conventions
 
